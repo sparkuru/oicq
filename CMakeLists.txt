@@ -29,6 +29,7 @@ add_custom_command(
           ${OICQ_RUNTIME_DIR}/protocol.js
           ${OICQ_RUNTIME_DIR}/renderer.js
           ${OICQ_RUNTIME_DIR}/kernel.js
+          ${OICQ_RUNTIME_DIR}/kernel-rpc.js
           ${OICQ_BUILTIN_SOURCES}
           ${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed_runtime.py
   COMMENT "Embedding oicq runtime"
@@ -122,6 +123,8 @@ if(BUILD_TESTING)
              COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernel_test.js)
     add_test(NAME anti_recall_pro_test
              COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/anti_recall_pro_test.js)
+    add_test(NAME no_update_test
+             COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/no_update_test.js)
   else()
     message(STATUS "node not found; JavaScript tests skipped")
   endif()

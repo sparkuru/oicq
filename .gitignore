@@ -22,10 +22,10 @@ logs/
 *.pid
 
 # Reference samples and history (workspace-only)
-archive/
+/archive/
 
 # Experiment harness and its artefacts stay local
-experiments/
+/experiments/
 
 # Local reverse-engineering container (hako image + wrapper)
 hako
