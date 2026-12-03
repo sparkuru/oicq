@@ -21,6 +21,9 @@ PAYLOAD = [
     ("protocol.js", "protocol.js"),
     ("renderer.js", "renderer.js"),
     ("kernel.js", "kernel.js"),
+    ("kernel-rpc.js", "kernel-rpc.js"),
+    ("config.js", "config.js"),
+    ("rate-limit.js", "rate-limit.js"),
 ]
 
 

@@ -61,6 +61,35 @@ use `config.json` -> `{"kernel":{"hooks":true}}` for the bridge and an isolated 
 
 UI: `Ctrl/Cmd+Shift+O` opens the panel, `Ctrl/Cmd+K` opens the command palette.
 
+## Modes and config
+
+`<data root>/config.json` selects one of two modes; the artifact (`oicq.so`) is
+the same file in both.
+
+| Mode | Renderer UI | Kernel bridge | Builtins | Test automation |
+| --- | --- | --- | --- | --- |
+| `common` (default) | panel, on | opt-in (`kernel.hooks`) | all | honoured |
+| `bot` | off | forced on | only `bot.builtins` | ignored |
+
+`bot` mode exists for a resident process: no DOM delivery, frames are the only
+API surface, and the builtin allowlist keeps renderer-only plugins out. The
+mode preset only fills keys the file does not set; two invariants are enforced
+afterwards (a bot with the panel, or without the bridge, is rejected with a
+warning). Unknown keys, wrong types and out-of-range numbers fall back to the
+default and are logged as `config:` warnings instead of failing the boot.
+
+Bot values are ordinary config, so a deployment can tune them per `HOME`:
+
+- `bot.transport` — `unix` socket for the external bot process (`path: null`
+  derives `<data root>/bot.sock`), or `none`.
+- `bot.rate` — `privatePerSecond`, `groupPerMinute`, `burst`; `0` disables a
+  limit. Exposed to builtins as `api.bot.rate(kind)`.
+- `bot.rpc` — `timeoutMs`, `maxPending` for forged kernel frames.
+- `bot.sender` — `main` / `login` / a `webContents` id.
+- `bot.login.mode` — `frames` only; DOM login is not part of bot mode.
+
+[`config.example.json`](config.example.json) lists every key with its default.
+
 ## Runtime directories
 
 With `oicq.so` loaded, the runtime creates these paths outside the repository. 

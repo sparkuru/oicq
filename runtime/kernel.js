@@ -42,6 +42,7 @@ function describeReceive(rest) {
       eventName: meta.eventName || null,
       callbackId: meta.callbackId === undefined ? null : meta.callbackId,
       cmd,
+      meta,
       legacy: false,
     };
   }
@@ -53,6 +54,7 @@ function describeReceive(rest) {
     eventName: meta.eventName || null,
     callbackId: meta.callbackId === undefined ? null : meta.callbackId,
     cmd: null,
+    meta,
     legacy: true,
   };
 }
@@ -68,12 +70,37 @@ function describeSend(args) {
     eventName: (hasMeta && first.eventName) || (body && body.eventName) || null,
     cmd: Array.isArray(cmd) ? cmd[0] : cmd || null,
     payload: body,
+    meta: hasMeta ? first : null,
     hasMeta,
   };
 }
 
 module.exports = function createKernelBridge({ ipcMain, log, dispatch }) {
   let installed = false;
+  // Raw frame listeners. Plugin hooks (dispatch) are allowed to rewrite or
+  // cancel a frame; these listeners only observe, which is what the RPC layer
+  // and the capture path need. Kept separate so a plugin cannot starve them.
+  const frameListeners = { receive: [], send: [] };
+
+  function onFrame(stage, fn) {
+    const chain = frameListeners[stage];
+    if (!chain || typeof fn !== 'function') return () => {};
+    chain.push(fn);
+    return () => {
+      const index = chain.indexOf(fn);
+      if (index !== -1) chain.splice(index, 1);
+    };
+  }
+
+  function notifyFrame(stage, context) {
+    for (const fn of frameListeners[stage].slice()) {
+      try {
+        fn(context);
+      } catch (error) {
+        log('warn', `kernel ${stage} listener:`, error && error.message);
+      }
+    }
+  }
 
   function reply(event, callbackId, payload) {
     if (callbackId === null || !event || !event.sender) return false;
@@ -110,9 +137,13 @@ module.exports = function createKernelBridge({ ipcMain, log, dispatch }) {
         eventName: meta.eventName,
         callbackId: meta.callbackId,
         cmdType: meta.cmd ? meta.cmd.cmdType : null,
+        meta: meta.meta,
+        senderId: typeof event.sender.id === 'number' ? event.sender.id : null,
+        senderType: typeof event.sender.getType === 'function' ? event.sender.getType() : null,
         cancel: false,
         reply: (payload) => reply(event, meta.callbackId, payload),
       };
+      notifyFrame('receive', ctx);
       try {
         dispatch('receive', ctx);
       } catch (error) {
@@ -145,8 +176,14 @@ module.exports = function createKernelBridge({ ipcMain, log, dispatch }) {
         eventName: meta.eventName,
         cmd: meta.cmd,
         payload: meta.payload,
+        meta: meta.meta,
+        callbackId: meta.meta && meta.meta.callbackId !== undefined ? meta.meta.callbackId : null,
+        promiseStatue: meta.meta ? meta.meta.promiseStatue : null,
+        targetId: typeof contents.id === 'number' ? contents.id : null,
+        targetType: contents.getType ? contents.getType() : null,
         cancel: false,
       };
+      notifyFrame('send', ctx);
       try {
         dispatch('send', ctx);
       } catch (error) {
@@ -163,5 +200,5 @@ module.exports = function createKernelBridge({ ipcMain, log, dispatch }) {
     };
   }
 
-  return { install, wrapContents, isInstalled: () => installed };
+  return { install, wrapContents, isInstalled: () => installed, onFrame };
 };

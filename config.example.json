@@ -1,0 +1,22 @@
+{
+  "configVersion": 1,
+  "mode": "common",
+  "log": { "level": "info" },
+  "ui": { "enabled": true },
+  "kernel": { "hooks": false },
+  "capture": {
+    "enabled": true,
+    "dir": null,
+    "maxBytes": 65536,
+    "rotateBytes": 134217728
+  },
+  "plugins": { "enabled": null, "disabled": [] },
+  "bot": {
+    "builtins": ["no-update", "kernel-capture"],
+    "transport": { "type": "unix", "path": null, "mode": "0600" },
+    "rpc": { "timeoutMs": 8000, "maxPending": 128 },
+    "rate": { "privatePerSecond": 1, "groupPerMinute": 20, "burst": 3 },
+    "login": { "mode": "frames" },
+    "sender": "main"
+  }
+}

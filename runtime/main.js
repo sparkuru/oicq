@@ -32,37 +32,11 @@
     push: 'oicq:push',
   };
 
-  const DEFAULT_CONFIG = {
-    enabled: true,
-    ui: {
-      enabled: true,
-      hotkey: 'CmdOrCtrl+Shift+O',
-      palette: 'CmdOrCtrl+K',
-      accent: '#5b8cff',
-      density: 'comfortable',
-      dock: 'right',
-      width: 344,
-      autoOpen: false,
-    },
-    plugins: { enabled: null, disabled: [] },
-    // Test-only automation for the login window. Off by default; the panel
-    // never exposes it.
-    test: {
-      autoLogin: false,
-      dumpLogin: false,
-      autoOpenChat: false,
-      sendSelf: '',
-      sendSelfCurrent: false,
-      sendSelfDry: false,
-      dumpDom: false,
-      markFirst: false,
-    },
-    // Second switch for the kernel bridge: QQ's launcher strips unknown
-    // environment variables on Linux, so a config flag is the only reliable
-    // opt-in there. Both are off by default; either one enables the bridge.
-    kernel: { hooks: false },
-    log: { level: 'info' },
-  };
+  // Schema, mode presets and validation live in config.js so tests and the
+  // runtime agree on one definition. The file is the only knob on Linux: the
+  // launcher strips OICQ_* variables.
+  const { loadConfig, normalize, merge } = require(path.join(__dirname, 'config.js'));
+  const { createRateLimiter } = require(path.join(__dirname, 'rate-limit.js'));
 
   // ---------------------------------------------------------------- data root
   function resolveRoot() {
@@ -79,6 +53,7 @@
     data: path.join(root, 'data'),
     logs: path.join(root, 'logs'),
     logFile: path.join(root, 'logs', 'runtime.log'),
+    botSocket: null,
   };
 
   function ensureDirs() {
@@ -119,21 +94,19 @@
 
   // ---------------------------------------------------------------------- log
   const LEVELS = { error: 0, warn: 1, info: 2, debug: 3 };
-  let config = mergeConfig(DEFAULT_CONFIG, readJson(paths.config, {}));
+  const loaded = loadConfig(paths.config);
+  const startupWarnings = loaded.warnings.slice();
+  let config = loaded.config;
+  delete config.__warnings;
   let level = LEVELS[config.log && config.log.level] ?? LEVELS.info;
+  // Derived transport path: an explicit path wins, otherwise the data root
+  // owns the socket (one HOME / instance = one path).
+  paths.botSocket = config.bot.transport.path || path.join(root, 'bot.sock');
+  let botRate = createRateLimiter(config.bot.rate);
 
   function mergeConfig(base, patch) {
-    if (!patch || typeof patch !== 'object') return { ...base };
-    const out = { ...base };
-    for (const [key, value] of Object.entries(patch)) {
-      if (value && typeof value === 'object' && !Array.isArray(value) &&
-          base[key] && typeof base[key] === 'object') {
-        out[key] = mergeConfig(base[key], value);
-      } else if (value !== undefined) {
-        out[key] = value;
-      }
-    }
-    return out;
+    if (!patch || typeof patch !== 'object') return base;
+    return normalize(merge(base, patch));
   }
 
   function stamp() {
@@ -211,6 +184,13 @@
     if (pending.length > 400) flush();
     else scheduleFlush();
     maybeRotate();
+  }
+
+  for (const warning of startupWarnings) log('warn', 'config:', warning);
+  log('info', `mode ${config.mode}`);
+  if (config.mode === 'bot') {
+    log('info', 'bot transport', config.bot.transport.type, paths.botSocket,
+        `rate ${config.bot.rate.privatePerSecond}/s private, ${config.bot.rate.groupPerMinute}/min group, burst ${config.bot.rate.burst}`);
   }
 
   function stringify(value) {
@@ -329,12 +309,46 @@
     }));
   }
 
+  // ------------------------------------------------------------- kernel sender
+  // The renderer that owns the frame. Prefer the main window; the login window
+  // is the only one that exists early, and getLoginList works from it too.
+  function kernelSender(kind) {
+    if (!electron) return null;
+    if (typeof kind === 'number' && electron.webContents) {
+      try {
+        const byId = electron.webContents.fromId(kind);
+        return byId && !byId.isDestroyed() ? byId : null;
+      } catch {
+        return null;
+      }
+    }
+    if (!electron.BrowserWindow) return null;
+    let fallback = null;
+    let login = null;
+    for (const window of electron.BrowserWindow.getAllWindows()) {
+      try {
+        if (window.isDestroyed()) continue;
+        const contents = window.webContents;
+        if (!contents || contents.isDestroyed()) continue;
+        const url = String((contents.getURL && contents.getURL()) || '');
+        if (kind === 'login' && url.includes('renderer/login.html')) return contents;
+        if (kind !== 'login' && url.includes('renderer/index.html')) return contents;
+        if (!login && url.includes('renderer/login.html')) login = contents;
+        if (!fallback) fallback = contents;
+      } catch {
+        /* window vanished mid-iteration */
+      }
+    }
+    return login || fallback;
+  }
+
   // ------------------------------------------------------------- kernel hooks
   // Synchronous, matcher-scoped interceptors for the optional kernel bridge
   // (runtime/kernel.js). Kept separate from `pipelines` on purpose: an IPC frame
   // cannot await, so an async handler here would silently lose its effect.
   const kernelHooks = { receive: [], send: [] };
   let kernelBridge = null;
+  let kernelRpc = null;
   // Frame counters: enough to prove the bridge parses real traffic without
   // turning every IPC into a log line. The first frames also go to debug.
   const kernelStats = { receive: 0, send: 0, methods: new Map(), events: new Map() };
@@ -366,7 +380,8 @@
   // a hard failure instead of a registration that never fires.
   const kernelEnabled = () => Boolean(kernelBridge && kernelBridge.isInstalled());
   const kernelHooksRequested = () =>
-    process.env.OICQ_KERNEL_HOOKS === '1'
+    config.mode === 'bot'
+    || process.env.OICQ_KERNEL_HOOKS === '1'
     || Boolean(config.kernel && config.kernel.hooks === true);
 
   function makeKernelMatcher(spec) {
@@ -440,6 +455,7 @@
         methods: top(kernelStats.methods),
         events: top(kernelStats.events),
       },
+      rpc: kernelRpc ? kernelRpc.summary() : null,
     };
   }
 
@@ -531,6 +547,21 @@
       // Kernel hooks are builtin-only: an external plugin has no signature and
       // must not be able to observe or rewrite every IPC frame. `enabled` is
       // false unless OICQ_KERNEL_HOOKS=1 actually installed the bridge.
+      // Bot surface is builtin-only for the same reason as kernel hooks: an
+      // external plugin must not pace or inspect the bot transport.
+      bot: manifest.builtin
+        ? Object.freeze({
+          get mode() {
+            return config.mode;
+          },
+          get socket() {
+            return paths.botSocket;
+          },
+          config: () => config.bot,
+          rate: (kind) => botRate.take(kind),
+          peek: (kind) => botRate.peek(kind),
+        })
+        : null,
       kernel: manifest.builtin
         ? Object.freeze({
           // Ask before registering: with the gate closed there is no bridge to
@@ -541,6 +572,15 @@
           },
           receive: (spec, fn) => addKernelHook('receive', manifest.id, spec, fn),
           send: (spec, fn) => addKernelHook('send', manifest.id, spec, fn),
+          // Frame-level call: builds a renderer frame and resolves on the
+          // matching IPC_DOWN callbackId. Builtin-only, same gate as hooks.
+          call: (method, args, options) => {
+            if (!kernelRpc) throw new Error('kernel rpc is unavailable');
+            return kernelRpc.call(method, args, options);
+          },
+          sender: (kind) => (kernelRpc ? kernelRpc.sender(kind) : null),
+          pending: () => (kernelRpc ? kernelRpc.pendingCount() : 0),
+          stats: () => (kernelRpc ? kernelRpc.summary() : null),
         })
         : null,
       ui: {
@@ -899,7 +939,20 @@
   }
 
   function scanBuiltins() {
-    for (const entry of builtinFiles()) loadBuiltin(entry.file, entry.id);
+    // Bot mode loads only what the bot needs: no panel, no renderer rewrites.
+    const allow = config.mode === 'bot' && Array.isArray(config.bot && config.bot.builtins)
+      ? new Set(config.bot.builtins)
+      : null;
+    for (const entry of builtinFiles()) {
+      if (allow) {
+        const name = entry.id.slice('builtin:'.length);
+        if (!allow.has(name)) {
+          log('info', `skip ${entry.id}: not in bot.builtins`);
+          continue;
+        }
+      }
+      loadBuiltin(entry.file, entry.id);
+    }
   }
 
   function scanPlugins() {
@@ -1089,6 +1142,14 @@
       version: VERSION,
       api: API_VERSION,
       root: paths.root,
+      mode: config.mode,
+      bot: {
+        socket: paths.botSocket,
+        transport: config.bot.transport.type,
+        rate: config.bot.rate,
+        rpc: config.bot.rpc,
+        builtins: config.bot.builtins,
+      },
       config,
       plugins: pluginSummary(),
       pipelines: pipelineSummary(),
@@ -1110,7 +1171,12 @@
         return state();
       case 'config:set': {
         config = mergeConfig(config, request.patch || {});
+        const warnings = config.__warnings || [];
+        delete config.__warnings;
+        for (const warning of warnings) log('warn', 'config:', warning);
         level = LEVELS[config.log && config.log.level] ?? level;
+        botRate = createRateLimiter(config.bot.rate);
+        paths.botSocket = config.bot.transport.path || path.join(paths.root, 'bot.sock');
         writeJson(paths.config, config);
         push({ kind: 'refresh' });
         return state();
@@ -1299,6 +1365,7 @@
   // click the login button. ref injects with `$$$`; this is the same thing via
   // executeJavaScript. Off by default, only reachable through config.
   async function maybeAutoLogin(contents) {
+    if (config.mode === 'bot') return;
     const test = config.test || {};
     if (!test.autoLogin && !test.dumpLogin) return;
     let url = '';
@@ -1785,6 +1852,14 @@
 
   function wireRenderer() {
     if (!electron || !electron.app) return;
+    if (config.mode === 'bot') {
+      log('info', 'bot mode: renderer UI disabled');
+      return;
+    }
+    if (config.ui && config.ui.enabled === false) {
+      log('info', 'ui.enabled=false: renderer UI disabled for this run');
+      return;
+    }
     if (process.env.OICQ_NO_UI === '1') {
       log('info', 'OICQ_NO_UI=1: renderer UI disabled for this run');
       return;
@@ -1959,6 +2034,15 @@
       list: pipelineSummary,
     },
     kernel: kernelSummary,
+    // Mode and bot transport are readable from the injected realm, which is
+    // where a future external-process bridge will look for them.
+    mode: () => config.mode,
+    bot: () => ({
+      socket: paths.botSocket,
+      transport: config.bot.transport.type,
+      rate: botRate.limits,
+      rpc: config.bot.rpc,
+    }),
     // Route-scoped renderer contributions for a given hash; also the seam the
     // harness uses to verify routing without an Electron window.
     contributions: (hash) => contributionsFor(hash),
@@ -1984,6 +2068,20 @@
       if (bridge.install()) {
         kernelBridge = bridge;
         log('info', 'kernel bridge installed');
+        try {
+          const createRpc = require(path.join(__dirname, 'kernel-rpc.js'));
+          kernelRpc = createRpc({
+            ipcMain: electron && electron.ipcMain,
+            bridge: kernelBridge,
+            log,
+            getSender: kernelSender,
+            defaultTimeout: config.bot.rpc.timeoutMs,
+            maxPending: config.bot.rpc.maxPending,
+          });
+          log('info', 'kernel rpc ready');
+        } catch (error) {
+          log('warn', 'kernel rpc failed:', error && error.message);
+        }
       } else {
         log('warn', 'kernel bridge requested but ipcMain is unavailable');
       }
