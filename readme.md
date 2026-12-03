@@ -1,12 +1,7 @@
-```
-LD_PRELOAD ./oicq.so            Linux
-insert_dylib / dylib injection  macOS
-dbghelp.dll proxy               Windows
-        └─ hook v8::ScriptCompiler::CompileFunction
-             └─ anchor match → prepend require('<tmp>/oicq/boot.cjs') to the source → call the original → restore the source
-                  └─ runtime/main.js: config / plugin sandbox / command bus / IPC
-                       └─ runtime/renderer.js: panel, floating ball, command palette, settings (Shadow DOM)
-```
+
+- linux: `LD_PRELOAD ./oicq.so`
+- macos: `insert_dylib`
+- windows: `dbghelp.dll` proxy, `hook v8::ScriptCompiler::CompileFunction`
 
 ## Layout
 
@@ -38,28 +33,54 @@ Artifact: `build/oicq.so` (`oicq-nt.dll` on Windows, deployed under the name `db
 OICQ_DATA_DIR=$PWD/.data LD_PRELOAD=$PWD/build/oicq.so /path/to/qq
 ```
 
-| Environment variable | Effect |
-| --- | --- |
-| `OICQ_DATA_DIR` | data root, defaults to `~/.oicq` |
-| `OICQ_LOG` | `error` / `warn` / `info` / `debug` |
-| `OICQ_RUNTIME` | `host` (default) / `minimal` |
-| `OICQ_ANCHORS` | anchor table, e.g. `name=boot,length=62,marker=require(` |
-| `OICQ_MAX_HITS` | `1` (default: inject once, then only forward) / `0` (inject on every hit, for debugging) |
-| `OICQ_INPLACE_SPLICE` | `1` switches back to in-place rewriting |
-| `OICQ_DRY_RUN` | `1` only write the payload, do not resolve symbols |
-| `OICQ_AUTOINIT` | `0` disables start-on-load |
-| `OICQ_UNSAFE_HOOK` | `1` allows "restore-then-repatch" on a non-relocatable prologue (refused by default) |
-| `OICQ_NO_UI` | `1` skips the renderer preload (keeps only the main-process host, for troubleshooting) |
-| `OICQ_KERNEL_HOOKS` | `1` installs the kernel-IPC bridge; builtin plugins that need it stay `unavailable` otherwise |
+| Env | Default | Effect |
+| --- | --- | --- |
+| `OICQ_DATA_DIR` | `~/.oicq` | data root; a relative path is ignored and falls back to `~/.oicq` |
+| `OICQ_LOG` | `info` | `error` / `warn` / `info` / `debug` |
+| `OICQ_TRACE` | unset | any value prints `[oicq]` init/worker stage markers to stderr |
+| `OICQ_RUNTIME` | `auto` (embedded host) | `host` forces the full host, `minimal` keeps only the loader stub |
+| `OICQ_TEMP_DIR` | system temp dir | parent of the written payload (`<dir>/oicq/`) |
+| `OICQ_ANCHORS` | built-in table | anchor table override, e.g. `name=boot,length=62,marker=require(` |
+| `OICQ_MAX_HITS` | `1` | `1` injects once, then only forwards; `0` injects on every hit (debugging) |
+| `OICQ_INPLACE_SPLICE` | unset (safe splice) | `1` switches back to in-place rewriting |
+| `OICQ_DRY_RUN` | unset | `1` only writes the payload, does not resolve symbols |
+| `OICQ_AUTOINIT` | on | `0` disables start-on-load |
+| `OICQ_UNSAFE_HOOK` | unset (refused) | `1` allows "restore-then-repatch" on a non-relocatable prologue |
+| `OICQ_NO_UI` | unset (UI on) | `1` skips the renderer preload, keeping only the main-process host |
+| `OICQ_RENDERER_PATH` | `renderer.js` next to the runtime | alternate renderer UI source file |
+| `OICQ_KERNEL_HOOKS` | off | `1` installs the kernel-IPC bridge; builtin plugins that need it stay `unavailable` |
+| `OICQ_FRAME_CAPTURE` | on | `0` makes the `kernel-capture` plugin `unavailable` |
+| `OICQ_VERBOSE_CONSOLE` | off (warn/error only) | `1` also writes renderer info/verbose console output to runtime.log |
+| `OICQ_SHIELD` | on | `0` disables the observation-surface consistency layer; verify with `scripts/checksec.sh` |
+| `OICQ_SHIELD_HIDE` | empty | extra module names to hide from maps/smaps/dl_iterate_phdr, colon-separated |
+| `OICQ_SHIELD_DEBUG` | off | `1` prints the consistency layer's own baseline to stderr |
 
-On Linux QQ's own launcher strips unknown `OICQ_*` variables; use
-`config.json` -> `{"kernel":{"hooks":true}}` for the bridge and an isolated
-`HOME` for the data root when testing the real client.
-| `OICQ_VERBOSE_CONSOLE` | `1` also writes renderer info/verbose console output to runtime.log (warning/error only by default) |
-| `OICQ_FORCE_PRELOAD_RELOAD` | `1` allows one reload when a window missed the preload (no reload by default, to avoid signing out) |
-| `OICQ_SHIELD` | `0` disables the observation-surface consistency layer (enabled by default; verify with `scripts/checksec.sh`) |
-| `OICQ_SHIELD_HIDE` | additional module names to hide from maps/smaps/dl_iterate_phdr, colon-separated |
-| `OICQ_SHIELD_DEBUG` | `1` prints the consistency layer's own baseline to stderr |
+On Linux QQ's own launcher strips unknown `OICQ_*` variables
+
+use `config.json` -> `{"kernel":{"hooks":true}}` for the bridge and an isolated `HOME` for the data root when testing the real client.
 
 UI: `Ctrl/Cmd+Shift+O` opens the panel, `Ctrl/Cmd+K` opens the command palette.
 
+## Runtime directories
+
+With `oicq.so` loaded, the runtime creates these paths outside the repository. 
+
+`<data root>` is `OICQ_DATA_DIR` when it is absolute, otherwise `~/.oicq`;
+
+`<temp>` is `OICQ_TEMP_DIR`, otherwise the system temp directory.
+
+Effect when deleted:
+
+- **data loss** — the content is user data and is not rebuilt.
+- **stop first** — delete only after the client has exited; the file is reopened/recreated on the next run.
+- **regenerated** — safe to delete at any time; recreated with defaults on next use.
+
+| Path | Purpose | Effect |
+| --- | --- | --- |
+| `<data root>/` | data root; everything below lives here (mode `0700`) | data loss (recreated empty) |
+| `~/.cache/oicq/recalled-media/` | `anti-recall-pro`: copies of recalled images and files kept outside the hidden root so the client can still read them | data loss |
+| `<temp>/oicq/` | extracted JS payload: `boot.cjs`, `minimal.cjs`, `renderer.js`, `kernel.js`, `builtin-*.cjs` | regenerated on next start |
+
+`plugins/`, `data/` and `logs/` are created on every start even when no plugin uses them;
+
+the plugin-specific paths above only appear once the owning plugin runs (most of them only with `OICQ_KERNEL_HOOKS=1` or `kernel.hooks: true`).
