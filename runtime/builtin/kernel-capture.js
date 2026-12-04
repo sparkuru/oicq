@@ -212,6 +212,15 @@ module.exports = function activate(api, host) {
 
   const offReceive = api.kernel.receive({}, (context) => {
     record('up', context, context.args);
+    // Diagnostic: keep the outbound envelope visible while T2.1 is being
+    // pinned. It carries only {type, callbackId, eventName, peerId}, so the
+    // recorded fields are complete; a forged frame with the same four is still
+    // answered promiseStatue=fail, which is why the extra line stays.
+    if (context.method === 'nodeIKernelMsgService/sendMsg' && context.meta) {
+      const keys = Object.keys(context.meta);
+      api.debug('capture sendMsg meta', JSON.stringify(keys),
+          JSON.stringify(context.meta).slice(0, 300));
+    }
   });
   const offSend = api.kernel.send({}, (context) => {
     record('down', context, context.payload, { cmd: context.cmd || null });

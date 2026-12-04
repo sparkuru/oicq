@@ -1318,10 +1318,16 @@
         log('debug', 'renderer UI delivered', contents.id, JSON.stringify(target.bounds));
         maybeAutoOpenChat(contents).catch((error) =>
           log('warn', 'auto-open-chat failed:', error && error.message));
+        watchUiCommands(contents);
+        maybePlaceWindow(contents)
+          .then(() => maybeUiClick(contents))
+          .catch((error) => log('warn', 'ui click failed:', error && error.message));
         maybeSendSelf(contents).catch((error) =>
           log('warn', 'send-self failed:', error && error.message));
         maybeDumpDom(contents).catch((error) =>
           log('warn', 'dom dump failed:', error && error.message));
+        maybeDumpUi(contents).catch((error) =>
+          log('warn', 'ui dump failed:', error && error.message));
         maybeMarkFirst(contents).catch((error) =>
           log('warn', 'mark self-test failed:', error && error.message));
       })
@@ -1534,8 +1540,20 @@
     }
   }
 
-  // Test-only: send a message to "文件传输助手" so the outbound path
-  // (sendMsg -> pangu -> kernel) can be verified without touching a real peer.
+  // Test-only: send one message through the renderer's real input pipeline.
+  //
+  // Purpose: produce one real outbound frame (nodeIKernelMsgService/sendMsg)
+  // for T2.1 without guessing the payload. The automation types the way a user
+  // does: open the target chat, put the caret in the composer, insertText,
+  // Return.
+  //
+  // Three facts about this client shape the code:
+  //   - the main window paints `#/blank` first and routes to `#/main/message`
+  //     a moment later, so typing has to wait for the route;
+  //   - a freshly logged-in profile has an empty session list until the roster
+  //     syncs (tens of seconds), so opening the target is a retry loop;
+  //   - the composer is CKEditor: an unopened chat leaves `.ck-content` at 0x0,
+  //     and the caret has to be placed explicitly before insertText.
   async function maybeSendSelf(contents) {
     const switchText = (() => {
       try {
@@ -1553,126 +1571,315 @@
     })();
     const text = switchText || (config.test && config.test.sendSelf);
     if (!text) return;
-    await new Promise((resolve) => setTimeout(resolve, 2500));
+    const current = Boolean(config.test && config.test.sendSelfCurrent);
+    const names = switchChat
+      ? [switchChat]
+      : ['我的电脑', '文件传输助手', '我的手机', '我的设备', 'File Transfer'];
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const evaluate = (source) => contents.executeJavaScript(source);
+    const click = (point) => {
+      contents.sendInputEvent({
+        type: 'mouseDown', x: point.x, y: point.y, button: 'left', clickCount: 1,
+      });
+      contents.sendInputEvent({
+        type: 'mouseUp', x: point.x, y: point.y, button: 'left', clickCount: 1,
+      });
+    };
+
     for (let attempt = 0; attempt < 30; attempt += 1) {
       if (contents.isDestroyed()) return;
-      let prep = null;
+      let hash = '';
       try {
-        prep = await contents.executeJavaScript(`(async () => {
-          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-          const visible = (el) => el && el.getBoundingClientRect().width > 0;
-          const forcedChat = ${JSON.stringify(switchChat)};
-          const names = ['我的手机', '我的电脑', '我的设备', '文件传输助手', 'File Transfer'];
-          const current = ${JSON.stringify(Boolean(config.test && config.test.sendSelfCurrent))};
-          const items = [...document.querySelectorAll('.recent-contact-item')];
-          const target = current
-            ? null
-            : items.find((el) => {
-              if (forcedChat) return (el.textContent || '').includes(forcedChat);
-              return names.some((n) => (el.textContent || '').includes(n));
-            });
-          if (!current && !target) {
-            return { ok: false, reason: 'contact-missing', count: items.length };
+        hash = String(await evaluate('String(location.hash || "")'));
+      } catch (error) {
+        log('debug', 'send-self route probe failed:', error && error.message);
+      }
+      if (/^#\/main/.test(hash)) break;
+      await wait(500);
+    }
+    if (contents.isDestroyed()) return;
+
+    const findRows = `(() => {
+      const names = ${JSON.stringify(names)};
+      const visible = (el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const rows = [...document.querySelectorAll('.recent-contact-item')].filter(visible);
+      const hit = rows.find((el) => names.some((n) => (el.textContent || '').includes(n)));
+      const box = [...document.querySelectorAll('input')].filter((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 40 && r.height > 10 && /搜索|search/i.test(el.placeholder || '');
+      })[0];
+      return {
+        hash: String(location.hash || ''),
+        rows: rows.length,
+        hit: hit ? String(hit.textContent || '').trim().slice(0, 24) : '',
+        box: box
+          ? (() => {
+            const r = box.getBoundingClientRect();
+            return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+          })()
+          : null,
+      };
+    })()`;
+
+    let opened = current ? { ok: true, via: 'current' } : { ok: false };
+    let lastState = null;
+
+    // Phase A: the roster syncs a few seconds to a minute after login. Wait for
+    // the recent-contact list instead of typing into an empty client, then take
+    // the row whose text matches the target.
+    for (let round = 0; round < 90 && !(opened && opened.ok); round += 1) {
+      if (contents.isDestroyed()) return;
+      try {
+        lastState = await evaluate(findRows);
+      } catch (error) {
+        log('debug', 'send-self open probe failed:', error && error.message);
+      }
+      if (lastState && lastState.hit) {
+        try {
+          // A DOM .click() on a session row does not open the chat in this
+          // client: the row listens for the mouse sequence. Ask the renderer
+          // where the row is and press it with real input events instead.
+          const res = await evaluate(`(() => {
+            const names = ${JSON.stringify(names)};
+            const rows = [...document.querySelectorAll('.recent-contact-item')]
+              .filter((el) => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              });
+            const hit = rows.find((el) => names.some((n) => (el.textContent || '').includes(n)));
+            if (!hit) return { ok: false };
+            const r = hit.getBoundingClientRect();
+            return {
+              ok: true,
+              x: Math.round(r.left + r.width / 2),
+              y: Math.round(r.top + r.height / 2),
+              text: String(hit.textContent || '').trim().slice(0, 24),
+            };
+          })()`);
+          if (res && res.ok) {
+            click(res);
+            opened = { ok: true, via: 'session', text: res.text };
           }
-          if (target) {
-            target.click();
-            await sleep(900);
-          }
-          // Update / announcement dialogs grab focus; dismiss the known ones
-          // before typing or the keystrokes land on the close button.
-          const dismiss = [...document.querySelectorAll('button, .q-button, .q-dialog-close')]
-            .find((el) => visible(el)
-              && /下次再说|稍后|关闭|Later|Not now/.test(el.textContent || ''));
-          if (dismiss) {
-            dismiss.click();
-            await sleep(400);
-          }
+        } catch (error) {
+          log('debug', 'send-self session click failed:', error && error.message);
+        }
+        if (opened.ok) break;
+      }
+      if (round === 0) log('debug', 'send-self waiting for session list', JSON.stringify(lastState));
+      // A loaded session list without the target means it is not a recent
+      // chat: stop waiting early and go to search.
+      if (lastState && lastState.rows > 0 && round >= 6) break;
+      await wait(2000);
+    }
+
+    // Phase B: no session row carries the target (a fresh profile has no
+    // 文件传输助手 yet). Use the search box, which opens the search page, then
+    // wait for the server-side result row and click it.
+    if (!(opened && opened.ok) && lastState && lastState.box) {
+      try {
+        await evaluate(`(() => {
+          const box = [...document.querySelectorAll('input')].filter((el) => {
+            const r = el.getBoundingClientRect();
+            return r.width > 40 && r.height > 10 && /搜索|search/i.test(el.placeholder || '');
+          })[0];
+          if (!box) return false;
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+          setter.call(box, '');
+          box.dispatchEvent(new Event('input', { bubbles: true }));
+          box.focus();
+          return true;
+        })()`);
+      } catch (error) {
+        log('debug', 'send-self search clear failed:', error && error.message);
+      }
+      await wait(220);
+      contents.insertText(names[0]);
+      log('info', 'send-self search', names[0]);
+
+      for (let round = 0; round < 20 && !(opened && opened.ok); round += 1) {
+        if (contents.isDestroyed()) return;
+        let hit = null;
+        try {
+          hit = await evaluate(`(() => {
+            const names = ${JSON.stringify(names)};
+            const rows = [...document.querySelectorAll('div, li')]
+              .filter((el) => {
+                const r = el.getBoundingClientRect();
+                if (r.width < 200 || r.height < 36 || r.height > 96) return false;
+                const text = String(el.innerText || '').replace(/\s+/g, '');
+                if (/进入全网搜索|查找用户/.test(text)) return false;
+                return names.some((n) => text.includes(n));
+              })
+              .map((el) => {
+                const r = el.getBoundingClientRect();
+                return {
+                  el,
+                  area: r.width * r.height,
+                  text: String(el.innerText || '').replace(/\s+/g, ' ').slice(0, 32),
+                  cls: String(el.className || '').slice(0, 48),
+                };
+              })
+              .sort((a, b) => a.area - b.area);
+            if (!rows.length) {
+              return {
+                ok: false,
+                reason: 'no-result',
+                hash: String(location.hash || ''),
+                rows: document.querySelectorAll('[class*="search-result"], .list-item').length,
+              };
+            }
+            rows[0].el.click();
+            return { ok: true, text: rows[0].text, cls: rows[0].cls, area: Math.round(rows[0].area) };
+          })()`);
+        } catch (error) {
+          log('debug', 'send-self search result probe failed:', error && error.message);
+        }
+        if (hit && hit.ok) {
+          opened = { ok: true, via: 'search', text: hit.text };
+          log('info', 'send-self search hit', hit.text, hit.cls || '', `area=${hit.area}`);
+          break;
+        }
+        if (round === 0 || round === 5) log('debug', 'send-self search poll', JSON.stringify(hit));
+        await wait(1500);
+      }
+    }
+
+    if (!(opened && opened.ok)) {
+      log('warn', 'send-self: no chat to open', JSON.stringify({ opened, lastState }));
+      return;
+    }
+    if (opened.via !== 'current') {
+      log('info', 'send-self opened', opened.via, opened.text || '');
+      await wait(1500);
+    }
+
+    // Composer: poll until the chat view has laid the editor out.
+    let prep = null;
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      if (contents.isDestroyed()) return;
+      try {
+        prep = await evaluate(`(() => {
           const editors = [...document.querySelectorAll(
-            '[contenteditable="true"], .ck-content, div[contenteditable], textarea',
-          )].filter((el) => {
-            if (el.disabled) return false;
-            if (/ck-content/.test(String(el.className || ''))) return true;
-            const rect = el.getBoundingClientRect();
-            return rect.width > 0 && rect.bottom > innerHeight * 0.5;
-          });
+            '[contenteditable="true"], .ck-content, .ck-editor__editable, textarea',
+          )]
+            .filter((el) => !el.disabled)
+            .map((el) => ({ el, r: el.getBoundingClientRect() }))
+            .filter((item) => item.r.width > 100 && item.r.height > 10)
+            .sort((a, b) => b.r.bottom - a.r.bottom);
           if (!editors.length) {
-            return { ok: false, reason: 'editor-missing' };
+            const box = document.querySelector('.ck-content');
+            const r = box ? box.getBoundingClientRect() : null;
+            return {
+              ok: false,
+              reason: box ? 'editor-zero-size' : 'editor-missing',
+              rect: r ? [Math.round(r.width), Math.round(r.height)] : null,
+            };
           }
-          const editor = editors
-            .map((el) => ({ el, rect: el.getBoundingClientRect() }))
-            .filter((item) => item.rect.width > 100 && item.rect.height > 10)
-            .sort((a, b) => b.rect.bottom - a.rect.bottom)[0];
-          if (!editor) return { ok: false, reason: 'editor-zero-size' };
-          editor.el.scrollIntoView({ block: 'center' });
-          const rect = editor.el.getBoundingClientRect();
+          const el = editors[0].el;
+          el.scrollIntoView({ block: 'center' });
+          const r = el.getBoundingClientRect();
           return {
             ok: true,
-            via: String(editor.el.className || editor.el.tagName),
-            x: Math.round(rect.left + rect.width / 2),
-            y: Math.round(rect.top + rect.height / 2),
+            via: String(el.className || el.tagName).slice(0, 60),
+            x: Math.round(r.left + r.width / 2),
+            y: Math.round(r.top + r.height / 2),
           };
         })()`);
       } catch (error) {
-        log('debug', 'send-self probe failed:', error && error.message);
+        log('debug', 'send-self composer probe failed:', error && error.message);
       }
-      if (prep && prep.ok) {
-        if (config.test && config.test.sendSelfDry) {
-          log('info', 'send-self ok', 'dry', prep.via);
-          return;
-        }
+      if (prep && prep.ok) break;
+      if (prep && prep.reason && attempt % 6 === 5) {
+        log('debug', 'send-self composer attempt', attempt, JSON.stringify(prep));
+      }
+      await wait(500);
+    }
+    if (!prep || !prep.ok) {
+      log('warn', 'send-self: gave up', JSON.stringify(prep));
+      return;
+    }
+    if (config.test && config.test.sendSelfDry) {
+      log('info', 'send-self ok', 'dry', prep.via);
+      return;
+    }
+    try {
+      // CKEditor's editable is a contenteditable: focusing it and collapsing a
+      // range to its end puts the caret where insertText needs it.
+      let focused = false;
+      try {
+        focused = await evaluate(`(() => {
+          const editor = [...document.querySelectorAll('.ck-content, [contenteditable="true"]')]
+            .filter((el) => {
+              const r = el.getBoundingClientRect();
+              return r.width > 100 && r.height > 10;
+            })[0];
+          if (!editor) return false;
+          editor.focus();
+          const range = document.createRange();
+          range.selectNodeContents(editor);
+          range.collapse(false);
+          const selection = window.getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+          return document.activeElement === editor || editor.contains(document.activeElement);
+        })()`);
+      } catch (error) {
+        log('debug', 'send-self focus failed:', error && error.message);
+      }
+      if (!focused) {
         try {
-          // insertText goes through the renderer's real input pipeline; a DOM
-          // `execCommand` plus synthetic Enter did not reach the kernel.
-          // Focus first with a real click at the editor's center: CKEditor
-          // ignores programmatic .focus() in this client.
-          contents.sendInputEvent({
-            type: 'mouseDown', x: prep.x, y: prep.y, button: 'left', clickCount: 1,
-          });
-          contents.sendInputEvent({
-            type: 'mouseUp', x: prep.x, y: prep.y, button: 'left', clickCount: 1,
-          });
-          await new Promise((resolve) => setTimeout(resolve, 200));
-          contents.insertText(String(text));
-          await new Promise((resolve) => setTimeout(resolve, 150));
-          try {
-            const state = await contents.executeJavaScript(`(() => {
-              const el = document.activeElement;
-              const buttons = [...document.querySelectorAll('button, .q-button')]
-                .filter((b) => {
-                  const r = b.getBoundingClientRect();
-                  return r.width > 0 && r.bottom > innerHeight * 0.55;
-                })
-                .slice(0, 10)
-                .map((b) => ({
-                  cls: String(b.className || '').slice(0, 60),
-                  text: String(b.textContent || '').trim().slice(0, 12),
-                }));
-              return {
-                tag: el ? el.tagName : '',
-                cls: el ? String(el.className || '').slice(0, 60) : '',
-                len: el ? String(el.innerText || el.value || '').length : 0,
-                buttons,
-              };
-            })()`);
-            log('debug', 'send-self editor state', JSON.stringify(state));
-          } catch (error) {
-            log('debug', 'send-self state failed:', error && error.message);
-          }
-          contents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
-          contents.sendInputEvent({ type: 'char', keyCode: '\r' });
-          contents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
-          log('info', 'send-self submitted', prep.via);
-        } catch (error) {
-          log('warn', 'send-self submit failed:', error && error.message);
+          contents.focus();
+        } catch {
+          /* window may be unfocused */
         }
+        click(prep);
+        await wait(250);
+      }
+      contents.insertText(String(text));
+      await wait(250);
+      const readComposer = `(() => {
+        const active = document.activeElement;
+        const editor = document.querySelector('.ck-content') || active;
+        return {
+          tag: active ? active.tagName : '',
+          cls: active ? String(active.className || '').slice(0, 60) : '',
+          len: editor ? String(editor.innerText || editor.value || '').length : 0,
+          text: editor ? String(editor.innerText || editor.value || '').slice(0, 40) : '',
+        };
+      })()`;
+      let state = null;
+      try {
+        state = await evaluate(readComposer);
+      } catch (error) {
+        log('debug', 'send-self state failed:', error && error.message);
+      }
+      log('debug', 'send-self editor state', JSON.stringify(state));
+      if (!state || !state.len) {
+        click(prep);
+        await wait(300);
+        contents.insertText(String(text));
+        await wait(300);
+        try {
+          state = await evaluate(readComposer);
+        } catch (error) {
+          log('debug', 'send-self state retry failed:', error && error.message);
+        }
+        log('debug', 'send-self editor state (retry)', JSON.stringify(state));
+      }
+      if (!state || !state.len) {
+        log('warn', 'send-self: composer still empty after insertText');
         return;
       }
-      if (prep && prep.reason) {
-        log('debug', 'send-self attempt', attempt, JSON.stringify(prep));
-      }
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      contents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
+      contents.sendInputEvent({ type: 'char', keyCode: '\r' });
+      contents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
+      log('info', 'send-self submitted', prep.via, `len=${state.len}`);
+    } catch (error) {
+      log('warn', 'send-self submit failed:', error && error.message);
     }
-    log('warn', 'send-self: gave up');
   }
 
   // Test-only: dump the message container structure so selectors are based on
@@ -1730,6 +1937,247 @@
       log('info', 'dom dump', JSON.stringify(dump), 'frames=' + JSON.stringify(frameUrls));
     } catch (error) {
       log('warn', 'dom dump failed:', error && error.message);
+    }
+  }
+
+
+  // Test-only: a one-file command channel into the live renderer. Point
+  // test.uiCmdFile at a file; whenever its mtime changes its contents are
+  // evaluated in the main window and the value is written next to it as
+  // `<file>.result`. This is how selectors are discovered against a running
+  // client instead of guessing them between restarts.
+  const uiCmdBound = new Set();
+  function watchUiCommands(contents) {
+    const file = config.test && config.test.uiCmdFile;
+    if (!file || uiCmdBound.has(contents.id)) return;
+    uiCmdBound.add(contents.id);
+    let last = 0;
+    const timer = setInterval(() => {
+      try {
+        if (contents.isDestroyed()) {
+          clearInterval(timer);
+          return;
+        }
+        const stat = fs.statSync(file);
+        if (!stat.mtimeMs || stat.mtimeMs === last) return;
+        last = stat.mtimeMs;
+        const source = fs.readFileSync(file, 'utf8');
+        contents
+          .executeJavaScript(source)
+          .then((value) => {
+            fs.writeFileSync(`${file}.${contents.id}.result`, `${JSON.stringify({ at: new Date().toISOString(), value }, null, 2)}\n`);
+          })
+          .catch((error) => {
+            fs.writeFileSync(`${file}.${contents.id}.result`, `${JSON.stringify({ at: new Date().toISOString(), error: String(error && error.message) }, null, 2)}\n`);
+          });
+      } catch {
+        /* no command file yet */
+      }
+    }, 800);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  }
+
+  // Test-only: put the main window at a known place on screen. The desktop
+  // profile remembers its last position, and a window parked off-screen leaves
+  // the composer laid out at 0x0, which looks exactly like the headless
+  // editor-zero-size failure.
+  async function maybePlaceWindow(contents) {
+    const bounds = config.test && config.test.windowBounds;
+    if (!Array.isArray(bounds) || bounds.length < 4) return;
+    try {
+      const win = electron.BrowserWindow.fromWebContents(contents);
+      if (!win || win.isDestroyed()) return;
+      win.setBounds({
+        x: Number(bounds[0]),
+        y: Number(bounds[1]),
+        width: Number(bounds[2]),
+        height: Number(bounds[3]),
+      });
+      win.show();
+      win.focus();
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      log('info', 'window placed', JSON.stringify(win.getBounds()), `visible=${win.isVisible()}`);
+    } catch (error) {
+      log('warn', 'window place failed:', error && error.message);
+    }
+  }
+
+  // Test-only: replay a list of viewport clicks ([[x, y], ...]) so a state that
+  // only appears after a real click — a tab, a folder, a chat row — can be
+  // reached and then dumped. Real input events, not element.click().
+  async function maybeUiClick(contents) {
+    const points = config.test && Array.isArray(config.test.uiClick) ? config.test.uiClick : [];
+    if (!points.length) return;
+    await new Promise((resolve) => setTimeout(resolve, 8000));
+    for (const point of points) {
+      if (contents.isDestroyed()) return;
+      if (typeof point === 'string' && point) {
+        // DOM click by label or selector: tabs and list rows are ordinary
+        // React handlers, and this makes walking the UI deterministic. The
+        // composer still needs a real input event (see maybeSendSelf).
+        let result = null;
+        for (let attempt = 0; attempt < 15 && !(result && result.ok); attempt += 1) {
+        try {
+          result = await contents.executeJavaScript(`(() => {
+            const want = ${JSON.stringify(point)};
+            const bySelector = want.startsWith('#') || want.startsWith('.')
+              ? document.querySelector(want)
+              : null;
+            const el = bySelector || [...document.querySelectorAll('*')]
+              .filter((node) => {
+                const text = String(node.innerText || '').replace(/\s+/g, ' ').trim();
+                const title = String(node.getAttribute('title') || '');
+                if (title === want) return true;
+                if (text === want) return true;
+                // A label inside a row: match the smallest element that
+                // carries it, then let the click bubble to the row handler.
+                return text.includes(want) && text.length <= want.length + 12;
+              })
+              .sort((a, b) => a.getBoundingClientRect().width * a.getBoundingClientRect().height
+                - b.getBoundingClientRect().width * b.getBoundingClientRect().height)[0];
+            if (!el) {
+              return {
+                ok: false,
+                nav: [...document.querySelectorAll('.nav-item')]
+                  .map((node) => String(node.getAttribute('title') || node.innerText || '').trim())
+                  .slice(0, 8),
+              };
+            }
+            el.click();
+            return { ok: true, cls: String(el.className || '').slice(0, 50), text: String(el.innerText || '').trim().slice(0, 20) };
+          })()`);
+        } catch (error) {
+          log('warn', 'ui dom click failed:', error && error.message);
+        }
+        if (!result || !result.ok) await new Promise((resolve) => setTimeout(resolve, 700));
+        }
+        log('info', 'ui dom click', point, JSON.stringify(result));
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        continue;
+      }
+      if (!Array.isArray(point) || point.length < 2) continue;
+      const x = Number(point[0]);
+      const y = Number(point[1]);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      try {
+        contents.focus();
+      } catch {
+        /* window may be unfocused */
+      }
+      contents.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
+      contents.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
+      let hash = '';
+      try {
+        hash = String(await contents.executeJavaScript('String(location.hash || "")'));
+      } catch {
+        /* renderer may be busy */
+      }
+      log('info', 'ui click', `${x},${y}`, `hash=${hash}`);
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+    }
+  }
+
+  // Test-only: map the window the way a user sees it — route, nav rail,
+  // session list, search box and composer — so T2.1 target selection is based
+  // on the real DOM instead of guessed selectors. One line of JSON in the log.
+  async function maybeDumpUi(contents) {
+    if (!(config.test && config.test.dumpUi)) return;
+    try {
+      const win = electron.BrowserWindow.fromWebContents(contents);
+      if (win) {
+        win.show();
+        win.focus();
+      }
+    } catch {
+      /* headless */
+    }
+    await new Promise((resolve) => setTimeout(resolve, 15000));
+    if (contents.isDestroyed()) return;
+    try {
+      const dump = await contents.executeJavaScript(`(() => {
+        const rect = (el) => {
+          const r = el.getBoundingClientRect();
+          return [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)];
+        };
+        const brief = (el) => ({
+          cls: String(el.className || '').slice(0, 70),
+          text: String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 24),
+          rect: rect(el),
+        });
+        const navItems = [...document.querySelectorAll('.nav-item, .tab-item, .sidebar__nav > *')]
+          .map((el) => Object.assign({ tag: el.tagName, title: String(el.getAttribute('title') || el.getAttribute('aria-label') || '').slice(0, 20) }, brief(el)))
+          .slice(0, 12);
+        const left = [...document.querySelectorAll('*')]
+          .filter((el) => {
+            const r = el.getBoundingClientRect();
+            return r.left < 70 && r.width >= 18 && r.height >= 18 && r.top < innerHeight - 20;
+          })
+          .map((el) => Object.assign(
+            { tag: el.tagName, title: String(el.getAttribute('title') || el.getAttribute('aria-label') || '').slice(0, 20) },
+            brief(el),
+          ))
+          .slice(0, 24);
+        return {
+          href: location.href,
+          hash: location.hash,
+          navItems,
+          leftRail: left,
+          title: document.title,
+          bodyLen: document.body.innerHTML.length,
+          dpr: window.devicePixelRatio,
+          viewport: [window.innerWidth, window.innerHeight],
+          inputs: [...document.querySelectorAll('input, textarea')].slice(0, 8).map((el) => Object.assign(
+            { ph: el.placeholder || '', type: el.type || '', val: String(el.value || '').slice(0, 16) },
+            brief(el),
+          )),
+          edits: [...document.querySelectorAll('[contenteditable="true"], .ck-content, .ck-editor__editable')]
+            .slice(0, 4).map(brief),
+          sessions: [...document.querySelectorAll(
+            '[class*="recent-contact"], [class*="session-item"], [class*="chat-item"]',
+          )].slice(0, 12).map(brief),
+          contacts: [...document.querySelectorAll('[class*="contact-item"], [class*="list-item"]')]
+            .slice(0, 12).map(brief),
+          rail: [...document.querySelectorAll('[class*="nav"] *, [class*="tab"] *, [class*="sidebar"] > *')]
+            .filter((el) => String(el.innerText || '').trim().length > 0
+              && String(el.innerText || '').trim().length < 8)
+            .slice(0, 14).map(brief),
+          anchors: [...document.querySelectorAll('a[href]')].slice(0, 10)
+            .map((el) => String(el.getAttribute('href') || '').slice(0, 60)),
+          // Leaf text nodes: a readable outline of whatever panel is open.
+          textNodes: [...document.querySelectorAll('div, span, li, button, a')]
+            .filter((el) => {
+              const text = String(el.innerText || '').trim();
+              if (!text || text.length > 24) return false;
+              if (el.querySelector('div, span, li, button, a')) return false;
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            })
+            .slice(0, 40)
+            .map((el) => ({
+              cls: String(el.className || '').slice(0, 36),
+              text: String(el.innerText || '').trim().slice(0, 24),
+              rect: rect(el),
+            })),
+        };
+      })()`);
+      // Log lines are truncated by the logger, so the full map goes to a
+      // file next to the capture; the log keeps a one-line summary.
+      const file = path.join(paths.root, `ui-dump-${contents.id}.json`);
+      try {
+        fs.writeFileSync(file, `${JSON.stringify(dump, null, 2)}\n`);
+      } catch (error) {
+        log('warn', 'ui dump write failed:', error && error.message);
+      }
+      const summary = {
+        hash: dump.hash,
+        inputs: dump.inputs.length,
+        sessions: dump.sessions.length,
+        contacts: dump.contacts.length,
+        edits: dump.edits.map((el) => el.rect),
+      };
+      log('info', 'ui dump', JSON.stringify(summary), `file=${file}`);
+    } catch (error) {
+      log('warn', 'ui dump failed:', error && error.message);
     }
   }
 
