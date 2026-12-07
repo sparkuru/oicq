@@ -11,6 +11,10 @@
 // are rejected at registration: these paths cannot wait for a promise.
 
 const WRAPPED = Symbol.for('oicq.kernel.send');
+// Set by kernel-rpc.js on the event/frame/command it builds. Diagnosis only:
+// a real renderer frame never carries it, so a dump can tell the two apart
+// without inferring anything from the payload or the callbackId.
+const FORGED = Symbol.for('oicq.rpc.forged');
 
 // QQNT frames: ipcMain.emit(channel, event, {eventName, callbackId}, [method, ...args])
 // The same emitter carries internal traffic, so every field is discovered
@@ -59,6 +63,86 @@ function describeReceive(rest) {
   };
 }
 
+function hasForgedMark(value) {
+  if (!value || typeof value !== 'object') return false;
+  try {
+    return Object.getOwnPropertySymbols(value).includes(FORGED);
+  } catch {
+    return false;
+  }
+}
+
+function protoInfo(value) {
+  const empty = { name: null, keys: [] };
+  if (!value || typeof value !== 'object') return empty;
+  let proto;
+  try {
+    proto = Object.getPrototypeOf(value);
+  } catch {
+    return empty;
+  }
+  if (!proto) return empty;
+  let name = null;
+  try {
+    name = proto.constructor ? proto.constructor.name : null;
+  } catch {
+    /* exotic prototype */
+  }
+  let keys = [];
+  try {
+    keys = Object.getOwnPropertyNames(proto);
+  } catch {
+    /* exotic prototype */
+  }
+  return { name, keys };
+}
+
+// T2.1 diagnosis: compare a real renderer frame against a forged one on shape,
+// not on payload. The record holds property names, prototypes and primitive
+// type tags only; no field value, no message text, no uid.
+function describeFrameShape(channel, event, meta) {
+  const frame = meta.meta || {};
+  const command = meta.cmd || {};
+  const frameProto = protoInfo(frame);
+  const commandProto = protoInfo(command);
+  let sameFrame = null;
+  let peerIdEqSender = null;
+  try {
+    sameFrame = Boolean(event.senderFrame && event.senderFrame === event.sender.mainFrame);
+  } catch {
+    /* detached frame */
+  }
+  try {
+    peerIdEqSender = frame.peerId === event.sender.id;
+  } catch {
+    /* sender gone */
+  }
+  return {
+    at: new Date().toISOString(),
+    channel,
+    cmdName: meta.method,
+    forged: {
+      event: hasForgedMark(event),
+      frame: hasForgedMark(frame),
+      command: hasForgedMark(command),
+    },
+    eventKeys: Object.keys(event),
+    frameKeys: Object.keys(frame),
+    frameProto: frameProto.name,
+    frameProtoKeys: frameProto.keys,
+    frameToJSON: typeof frame.toJSON,
+    frameCmdName: frame.cmdName === undefined ? '<undefined>' : String(frame.cmdName),
+    frameCmdNameType: typeof frame.cmdName,
+    commandKeys: Object.keys(command),
+    commandProto: commandProto.name,
+    commandProtoKeys: commandProto.keys,
+    sameFrame,
+    frameId: event.frameId === undefined ? null : event.frameId,
+    processId: event.processId === undefined ? null : event.processId,
+    peerIdEqSender,
+  };
+}
+
 function describeSend(args) {
   const first = args[0];
   const hasMeta = args.length > 1
@@ -75,7 +159,7 @@ function describeSend(args) {
   };
 }
 
-module.exports = function createKernelBridge({ ipcMain, log, dispatch }) {
+module.exports = function createKernelBridge({ ipcMain, log, dispatch, dumpFrame }) {
   let installed = false;
   // Raw frame listeners. Plugin hooks (dispatch) are allowed to rewrite or
   // cancel a frame; these listeners only observe, which is what the RPC layer
@@ -143,6 +227,16 @@ module.exports = function createKernelBridge({ ipcMain, log, dispatch }) {
         cancel: false,
         reply: (payload) => reply(event, meta.callbackId, payload),
       };
+      // Only the sendMsg family: rare, and the one path under investigation.
+      // The callback is expected to queue its own IO; nothing blocks here.
+      if (typeof dumpFrame === 'function'
+          && typeof meta.method === 'string' && meta.method.endsWith('sendMsg')) {
+        try {
+          dumpFrame(describeFrameShape(channel, event, meta));
+        } catch (error) {
+          log('warn', 'kernel frame dump:', error && error.message);
+        }
+      }
       notifyFrame('receive', ctx);
       try {
         dispatch('receive', ctx);

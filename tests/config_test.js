@@ -51,7 +51,7 @@ check('bot mode applies the preset', () => {
   assert.strictEqual(config.ui.enabled, false);
   assert.strictEqual(config.kernel.hooks, true);
   assert.strictEqual(config.capture.enabled, false);
-  assert.deepStrictEqual(config.bot.builtins, ['no-update', 'kernel-capture']);
+  assert.deepStrictEqual(config.bot.builtins, ['no-update', 'kernel-capture', 'bot-bridge']);
   assert.strictEqual(config.bot.login.mode, 'frames');
 });
 

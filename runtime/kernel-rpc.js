@@ -19,6 +19,22 @@
 
 const { randomUUID } = require('node:crypto');
 
+// Diagnosis marker for the event/frame/command this module builds. The kernel
+// bridge dumps frame shape for the sendMsg family; a real renderer frame never
+// carries this symbol, so a dump can label itself without guessing from the
+// payload. Non-enumerable: it must not appear in Object.keys or JSON.
+const FORGED = Symbol.for('oicq.rpc.forged');
+
+function markForged(value) {
+  try {
+    Object.defineProperty(value, FORGED, { value: true, enumerable: false });
+  } catch {
+    /* frozen object: the dump then reads forged=false and says so */
+  }
+  return value;
+}
+
+
 module.exports = function createKernelRpc({
   ipcMain,
   bridge,
@@ -133,6 +149,9 @@ module.exports = function createKernelRpc({
       cmdType: opts.cmdType || 'invoke',
       payload,
     };
+    markForged(event);
+    markForged(frame);
+    markForged(command);
     const timeout = opts.timeout === undefined ? defaultTimeout : opts.timeout;
     const startedAt = Date.now();
     stats.calls += 1;

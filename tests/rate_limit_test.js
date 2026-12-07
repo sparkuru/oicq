@@ -77,4 +77,32 @@ check('peek does not consume', () => {
   assert.strictEqual(limiter.peek('private', 0).tokens, 1);
 });
 
+check('refund returns a spent token, capped at capacity', () => {
+  const limiter = createRateLimiter({ privatePerSecond: 1, burst: 2 });
+  limiter.take('private', 0);
+  limiter.take('private', 0);
+  assert.strictEqual(limiter.peek('private', 0).tokens, 0);
+  limiter.refund('private', 0);
+  assert.strictEqual(limiter.peek('private', 0).tokens, 1);
+  limiter.refund('private', 0);
+  limiter.refund('private', 0);
+  assert.strictEqual(limiter.peek('private', 0).tokens, 2, 'refund must not exceed burst');
+});
+
+check('refund is a no-op for an unlimited kind', () => {
+  const limiter = createRateLimiter({ privatePerSecond: 0, burst: 1 });
+  assert.strictEqual(limiter.refund('private', 0).ok, true);
+  assert.strictEqual(limiter.peek('private', 0).unlimited, true);
+});
+
+check('refund of a rate-limited call does not invent capacity', () => {
+  const limiter = createRateLimiter({ privatePerSecond: 1, burst: 1 });
+  assert.strictEqual(limiter.take('private', 0).ok, true);
+  const blocked = limiter.take('private', 0);
+  assert.strictEqual(blocked.ok, false);
+  // take() on an empty bucket consumed nothing, so a refund must not double it.
+  limiter.refund('private', 0);
+  assert.strictEqual(limiter.peek('private', 0).tokens, 1);
+});
+
 for (const line of checks) console.log(line);

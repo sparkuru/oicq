@@ -59,9 +59,12 @@ const DEFAULT_CONFIG = {
     autoOpenChat: false,
     sendSelf: '',
     sendSelfCurrent: false,
+    sendSelfChat: '',
+    sendText: null,
     sendSelfDry: false,
     dumpDom: false,
     dumpUi: false,
+    frameDump: false,
     uiClick: [],
     sendMsg: null,
     uiCmdFile: null,
@@ -72,7 +75,7 @@ const DEFAULT_CONFIG = {
   bot: {
     // Builtins loaded in bot mode. Order does not matter; unknown names are
     // ignored by the loader and reported here as a warning.
-    builtins: ['no-update', 'kernel-capture'],
+    builtins: ['no-update', 'kernel-capture', 'bot-bridge'],
     // P6 transport for the external bot process. `path: null` derives
     // <data root>/bot.sock; permissions are applied when the socket is created.
     transport: { type: 'unix', path: null, mode: '0600' },
@@ -84,6 +87,11 @@ const DEFAULT_CONFIG = {
     login: { mode: 'frames' },
     // Renderer used to forge frames: 'main' after login, 'login' before it.
     sender: 'main',
+    // UI send channel (D11). `bounds` is the window box the UI path needs to
+    // keep the composer laid out; bot mode has no test block, so it lives here.
+    // `queueTimeoutMs` is how long a second sendText waits for the first one
+    // before answering busy.
+    ui: { bounds: null, queueTimeoutMs: 5000, composerTimeoutMs: 15000 },
   },
 };
 
@@ -99,9 +107,12 @@ const MODE_PRESETS = {
       autoOpenChat: false,
       sendSelf: '',
       sendSelfCurrent: false,
+    sendSelfChat: '',
+    sendText: null,
       sendSelfDry: false,
       dumpDom: false,
       dumpUi: false,
+    frameDump: false,
       uiClick: [],
       sendMsg: null,
       uiCmdFile: null,
@@ -156,6 +167,22 @@ function unknownPaths(value, reference, prefix, out, depth) {
     }
     unknownPaths(item, reference[key], next, out, depth + 1);
   }
+}
+
+// A window box is [x, y, width, height]. Anything else is dropped with a
+// warning so a typo cannot park the main window off-screen.
+function validateBounds(value, warnings, label) {
+  if (value === null || value === undefined) return null;
+  if (!Array.isArray(value) || value.length < 4) {
+    if (Array.isArray(warnings)) warnings.push(`${label}: expected [x, y, width, height]; ignoring`);
+    return null;
+  }
+  const numbers = value.slice(0, 4).map(Number);
+  if (!numbers.every((item) => Number.isFinite(item)) || numbers[2] < 320 || numbers[3] < 240) {
+    if (Array.isArray(warnings)) warnings.push(`${label}: need 4 finite numbers with w>=320,h>=240; ignoring`);
+    return null;
+  }
+  return numbers;
 }
 
 function numberIn(value, fallback, min, max, warnings, label) {
@@ -272,6 +299,15 @@ function normalize(userConfig) {
     config.bot.rate.groupPerMinute, 20, 0, 6000, warnings, 'bot.rate.groupPerMinute',
   );
   config.bot.rate.burst = numberIn(config.bot.rate.burst, 3, 1, 100, warnings, 'bot.rate.burst');
+
+  config.bot.ui.bounds = validateBounds(config.bot.ui.bounds, warnings, 'bot.ui.bounds')
+    || validateBounds(config.test && config.test.windowBounds, [], 'test.windowBounds');
+  config.bot.ui.queueTimeoutMs = numberIn(
+    config.bot.ui.queueTimeoutMs, 5000, 0, 120000, warnings, 'bot.ui.queueTimeoutMs',
+  );
+  config.bot.ui.composerTimeoutMs = numberIn(
+    config.bot.ui.composerTimeoutMs, 15000, 100, 120000, warnings, 'bot.ui.composerTimeoutMs',
+  );
 
   config.bot.login.mode = stringOr(config.bot.login.mode, 'frames', warnings, 'bot.login.mode');
   if (!['frames', 'dom'].includes(config.bot.login.mode)) {

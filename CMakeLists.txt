@@ -32,6 +32,9 @@ add_custom_command(
           ${OICQ_RUNTIME_DIR}/kernel-rpc.js
           ${OICQ_RUNTIME_DIR}/config.js
           ${OICQ_RUNTIME_DIR}/rate-limit.js
+          ${OICQ_RUNTIME_DIR}/message.js
+          ${OICQ_RUNTIME_DIR}/bot-store.js
+          ${OICQ_RUNTIME_DIR}/identity.js
           ${OICQ_BUILTIN_SOURCES}
           ${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed_runtime.py
   COMMENT "Embedding oicq runtime"
@@ -127,6 +130,12 @@ if(BUILD_TESTING)
              COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernel_rpc_test.js)
     add_test(NAME config_test
              COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/config_test.js)
+    add_test(NAME identity_test
+             COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/identity_test.js)
+    add_test(NAME bot_store_test
+             COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/bot_store_test.js)
+    add_test(NAME message_test
+             COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/message_test.js)
     add_test(NAME rate_limit_test
              COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/rate_limit_test.js)
     add_test(NAME anti_recall_pro_test

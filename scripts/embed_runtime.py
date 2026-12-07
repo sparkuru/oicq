@@ -24,6 +24,9 @@ PAYLOAD = [
     ("kernel-rpc.js", "kernel-rpc.js"),
     ("config.js", "config.js"),
     ("rate-limit.js", "rate-limit.js"),
+    ("message.js", "message.js"),
+    ("bot-store.js", "bot-store.js"),
+    ("identity.js", "identity.js"),
 ]
 
 

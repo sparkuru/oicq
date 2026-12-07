@@ -56,6 +56,18 @@ function createRateLimiter(options = {}) {
     return { ok: false, waitMs, remaining: 0, kind };
   }
 
+  // Return one token: a caller that reserved pacing and then failed (window
+  // gone, chat not found, composer empty) must not burn the quota. Capped at
+  // the bucket capacity, and a no-op when the kind is unlimited.
+  function refund(kind = 'private', now = Date.now()) {
+    const limit = spec(kind);
+    if (limit.unlimited) return { ok: true, kind };
+    const bucket = bucketFor(kind, now);
+    refill(bucket, now);
+    bucket.tokens = Math.min(limit.capacity, bucket.tokens + 1);
+    return { ok: true, kind, tokens: bucket.tokens };
+  }
+
   function peek(kind = 'private', now = Date.now()) {
     const limit = spec(kind);
     if (limit.unlimited) return { tokens: Infinity, capacity: Infinity, unlimited: true, kind };
@@ -68,7 +80,7 @@ function createRateLimiter(options = {}) {
     buckets.clear();
   }
 
-  return { take, peek, reset, limits: { privatePerSecond, groupPerMinute, burst } };
+  return { take, refund, peek, reset, limits: { privatePerSecond, groupPerMinute, burst } };
 }
 
 module.exports = { createRateLimiter };

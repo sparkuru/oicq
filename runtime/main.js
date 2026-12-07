@@ -202,6 +202,148 @@
     }
   }
 
+  // --------------------------------------------------------- bot data plane
+  // Store + identity only exist in bot mode: common mode keeps its previous
+  // behaviour and memory profile. They are fed from the down-link frames the
+  // bridge already sees (msgList read-backs, onRecvMsg batches, recent-contact
+  // events), which is the same path the capture uses.
+  let botStore = null;
+  let botIdentity = null;
+  const botEventSinks = new Set();
+  let botEventSeq = 0;
+
+  function botEmit(event) {
+    const stamped = { cursor: ++botEventSeq, at: Date.now(), ...event };
+    for (const sink of botEventSinks) {
+      try {
+        sink(stamped);
+      } catch (error) {
+        log('warn', 'bot event sink:', error && error.message);
+      }
+    }
+    return stamped;
+  }
+
+  function onBotEvent(fn) {
+    if (typeof fn !== 'function') return () => {};
+    botEventSinks.add(fn);
+    return () => botEventSinks.delete(fn);
+  }
+
+  // Records hide inside whatever envelope the frame used; the same walker is
+  // used by the replay tool, so capture and runtime agree on what a message is.
+  function collectRecords(value, out) {
+    if (Array.isArray(value)) {
+      for (const item of value) collectRecords(item, out);
+      return;
+    }
+    if (!value || typeof value !== 'object') return;
+    if (Array.isArray(value.elements) && value.msgId !== undefined) out.push(value);
+    for (const item of Object.values(value)) collectRecords(item, out);
+  }
+
+  function botIngestPayload(payload, source) {
+    if (!botStore && !botIdentity) return;
+    if (!payload || typeof payload !== 'object') return;
+    const records = [];
+    collectRecords(payload, records);
+    if (botIdentity && Array.isArray(payload.changedList)) {
+      botIdentity.observeRecent(payload, source);
+    }
+    if (botIdentity && Array.isArray(payload.changedRecentContactLists)) {
+      botIdentity.observeRecent(payload, source);
+    }
+    if (!botStore || records.length === 0) return;
+    const result = botStore.ingest(records, source);
+    for (const msgId of result.added) {
+      const message = botStore.get(msgId);
+      // The socket gets a lean copy: `raw` stays in the store. A real msgList
+      // item is several KB of nested nulls and would dominate the ring buffer
+      // and the client's read budget.
+      if (message) botEmit({ kind: 'message', message: leanMessage(message), source });
+    }
+    if (result.aliases) log('debug', 'bot store aliases', result.aliases);
+  }
+
+  function leanMessage(message) {
+    const elems = (message.elems || []).map((element) => {
+      const { raw, ...rest } = element;
+      return rest;
+    });
+    const { raw, ...rest } = message;
+    return { ...rest, elems };
+  }
+
+  async function startBotDataPlane() {
+    try {
+      const { createBotStore } = require(path.join(__dirname, 'bot-store.js'));
+      const { createIdentityDirectory } = require(path.join(__dirname, 'identity.js'));
+      botStore = createBotStore({
+        persistPath: path.join(paths.data, 'bot-store.json'),
+        log,
+      });
+      botIdentity = createIdentityDirectory({
+        persistPath: path.join(paths.data, 'identity.json'),
+        log,
+      });
+      const loaded = await botStore.load();
+      const known = await botIdentity.load();
+      log('info', 'bot data plane', `store=${botStore.size}`, `identity=${botIdentity.summary().people}`,
+          `restored=${loaded.restored}/${known.restored}`);
+      if (kernelBridge && typeof kernelBridge.onFrame === 'function') {
+        kernelBridge.onFrame('send', (context) => {
+          try {
+            botIngestPayload(context && context.payload, 'recv');
+          } catch (error) {
+            log('warn', 'bot ingest failed:', error && error.message);
+          }
+        });
+      }
+      // Persist periodically; unref so a bot process can still exit.
+      const timer = setInterval(() => {
+        Promise.all([
+          botStore.flush().catch(() => {}),
+          botIdentity.save().catch(() => {}),
+        ]);
+      }, 30_000);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+    } catch (error) {
+      log('warn', 'bot data plane failed:', error && error.message);
+    }
+  }
+
+  // ------------------------------------------------------- frame shape probe
+  // T2.1: dump the shape (not the content) of every sendMsg-family frame the
+  // bridge sees. Records are queued and appended outside the synchronous
+  // ipcMain.emit path; nothing here may block a frame. Off unless
+  // test.frameDump is set, so common mode keeps its previous behaviour.
+  const frameDumpQueue = [];
+  let frameDumpScheduled = false;
+
+  function flushFrameDump() {
+    frameDumpScheduled = false;
+    if (frameDumpQueue.length === 0) return;
+    const lines = frameDumpQueue.splice(0).join('');
+    try {
+      fs.appendFileSync(path.join(paths.root, 'frame-dump.jsonl'), lines, { mode: 0o600 });
+    } catch (error) {
+      log('warn', 'frame dump:', error && error.message);
+    }
+  }
+
+  function dumpFrameShape(record) {
+    let line;
+    try {
+      line = `${JSON.stringify(record)}\n`;
+    } catch {
+      return;
+    }
+    frameDumpQueue.push(line);
+    if (frameDumpScheduled) return;
+    frameDumpScheduled = true;
+    setImmediate(flushFrameDump);
+  }
+
   // ------------------------------------------------------------------ command
   const commands = new Map(); // id -> {id, title, hint, run, plugin}
   const listeners = new Map(); // event -> Set<{fn, owner}>
@@ -560,6 +702,21 @@
           config: () => config.bot,
           rate: (kind) => botRate.take(kind),
           peek: (kind) => botRate.peek(kind),
+          refund: (kind) => botRate.refund(kind),
+          // Data plane (bot mode only; null in common mode).
+          store: () => (botStore ? botStore.summary() : null),
+          ingest: (records, source) => {
+            if (!botStore) return { added: [], duplicates: 0, aliases: 0 };
+            return botStore.ingest(records, source);
+          },
+          getMessage: (msgId) => (botStore ? botStore.get(msgId) : null),
+          recentMessages: (peer, count) => (botStore ? botStore.recent(peer, count) : []),
+          identity: () => (botIdentity ? botIdentity.summary() : null),
+          resolvePeer: (query) => (botIdentity ? botIdentity.resolve(query) : { ok: false, code: 'unknown' }),
+          onEvent: (fn) => onBotEvent(fn),
+          // D11 sends: same functions the runtime surface uses.
+          sendText: (spec) => sendTextViaUi(spec),
+          sendImage: (spec) => sendImageViaUi(spec),
         })
         : null,
       kernel: manifest.builtin
@@ -1324,6 +1481,8 @@
           .catch((error) => log('warn', 'ui click failed:', error && error.message));
         maybeSendSelf(contents).catch((error) =>
           log('warn', 'send-self failed:', error && error.message));
+        maybeSendText(contents).catch((error) =>
+          log('warn', 'send-text failed:', error && error.message));
         maybeDumpDom(contents).catch((error) =>
           log('warn', 'dom dump failed:', error && error.message));
         maybeDumpUi(contents).catch((error) =>
@@ -1572,9 +1731,15 @@
     const text = switchText || (config.test && config.test.sendSelf);
     if (!text) return;
     const current = Boolean(config.test && config.test.sendSelfCurrent);
+    // Target chat: the command-line switch wins, then the config knob. The
+    // built-in list is a fresh-profile guess; an existing profile usually has
+    // neither of those entries, so a lab run names the chat it already has.
+    const configChat = (config.test && config.test.sendSelfChat) || '';
     const names = switchChat
       ? [switchChat]
-      : ['我的电脑', '文件传输助手', '我的手机', '我的设备', 'File Transfer'];
+      : configChat
+        ? [String(configChat)]
+        : ['我的电脑', '文件传输助手', '我的手机', '我的设备', 'File Transfer'];
     const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const evaluate = (source) => contents.executeJavaScript(source);
     const click = (point) => {
@@ -1880,6 +2045,490 @@
     } catch (error) {
       log('warn', 'send-self submit failed:', error && error.message);
     }
+  }
+
+  // Image path (T2.2). D11 does not allow a forged frame here either, so the
+  // image goes in the way a person does it: clipboard + paste + Return.
+  // The two failure stages are reported separately:
+  //   paste-not-landed  clipboard had the image, the composer stayed empty
+  //   send-not-triggered  the composer holds an image but Return produced no frame
+  // The second one is detected by the caller (no sendMsg within the window), so
+  // this function only reports what it can see locally.
+  async function sendImageViaUi(spec) {
+    const chat = String((spec && spec.chat) || '');
+    const imagePath = String((spec && spec.image) || '');
+    const kind = (spec && spec.kind) === 'group' ? 'group' : 'private';
+    const fail = (code, extra) => ({ ok: false, code, chat, len: 0, cost: 'ui-image', ...(extra || {}) });
+    if (!chat) return fail('chat-not-found', { detail: 'chat name required' });
+    if (!imagePath) return fail('empty-image');
+    const fsLocal = require('node:fs');
+    if (!fsLocal.existsSync(imagePath)) return fail('empty-image', { detail: 'file missing' });
+
+    const uiConfig = config.bot && config.bot.ui ? config.bot.ui : {};
+    const queueTimeoutMs = Number((spec && spec.queueTimeoutMs) || uiConfig.queueTimeoutMs) || 0;
+    return withUiSendLock(queueTimeoutMs, async () => {
+      const ticket = botRate.take(kind);
+      if (!ticket.ok) return fail('rate-limited', { waitMs: ticket.waitMs });
+      let refund = true;
+      try {
+        const contents = await mainUiContents();
+        if (!contents) return fail('no-window', { detail: 'no #/main window yet' });
+        try {
+          const win = electron.BrowserWindow.fromWebContents(contents);
+          if (win && !win.isDestroyed()) {
+            const bounds = (uiConfig.bounds || (config.test && config.test.windowBounds)) || null;
+            if (Array.isArray(bounds) && bounds.length >= 4) {
+              win.setBounds({ x: Number(bounds[0]), y: Number(bounds[1]), width: Number(bounds[2]), height: Number(bounds[3]) });
+            }
+            win.show();
+            win.focus();
+            win.moveTop();
+            try { win.setAlwaysOnTop(true); win.setAlwaysOnTop(false); } catch { /* no always-on-top */ }
+          }
+        } catch (error) {
+          log('debug', 'send-image window raise failed:', error && error.message);
+        }
+        const opened = await openChatByName(contents, chat);
+        if (!opened.ok) return fail(opened.code, { detail: opened.detail });
+        await new Promise((resolve) => setTimeout(resolve, 900));
+
+        let focused = null;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          focused = await contents.executeJavaScript(`(() => {
+            const el = [...document.querySelectorAll('.ck-content, [contenteditable="true"]')]
+              .map((node) => ({ node, r: node.getBoundingClientRect() }))
+              .filter((item) => item.r.width > 100 && item.r.height > 10)[0];
+            if (!el) return { ok: false };
+            el.node.focus();
+            const range = document.createRange();
+            range.selectNodeContents(el.node);
+            range.collapse(false);
+            const selection = window.getSelection();
+            selection.removeAllRanges();
+            selection.addRange(range);
+            return { ok: true };
+          })()`);
+        } catch (error) {
+          log('debug', 'send-image focus failed:', error && error.message);
+        }
+        if (focused && focused.ok) break;
+        await nudgeWindow(contents);
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        }
+        if (!focused || !focused.ok) return fail('composer-empty', { detail: 'editor-zero-size' });
+
+        try {
+          const image = electron.nativeImage.createFromPath(imagePath);
+          if (!image || image.isEmpty()) return fail('empty-image', { detail: 'nativeImage empty' });
+          electron.clipboard.writeImage(image);
+        } catch (error) {
+          return fail('empty-image', { detail: `clipboard: ${error && error.message}` });
+        }
+        contents.paste();
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+        let pasted = null;
+        try {
+          pasted = await contents.executeJavaScript(`(() => {
+            const root = document.querySelector('.ck-content');
+            if (!root) return { ok: false };
+            const media = root.querySelectorAll('img, [class*="image"], [class*="file"], [class*="pic"]');
+            return {
+              ok: media.length > 0,
+              media: media.length,
+              len: String(root.innerText || '').length,
+            };
+          })()`);
+        } catch (error) {
+          log('debug', 'send-image composer probe failed:', error && error.message);
+        }
+        if (!pasted || !pasted.ok) return fail('composer-empty', { detail: 'paste-not-landed' });
+
+        contents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
+        contents.sendInputEvent({ type: 'char', keyCode: '\r' });
+        contents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
+        refund = false;
+        log('info', 'send-image', 'submitted', `media=${pasted.media}`, `chat=${chat}`);
+        return { ok: true, code: 'ok', chat, media: pasted.media, windowId: contents.id, cost: 'ui-image' };
+      } finally {
+        if (refund) botRate.refund(kind);
+      }
+    });
+  }
+
+  // Test-only: drive sendTextViaUi from config.test.sendText
+  // ({chat, text, kind?, count?, delayMs?, triggerFile?}). With a triggerFile
+  // the knob stays armed and fires once per mtime change, which is how the
+  // failure codes are reproduced on a live client (change the window state,
+  // touch the file, read the result). Without one it fires once after delayMs.
+  let uiSendWatcher = null;
+  async function maybeSendText(contents) {
+    const spec = config.test && config.test.sendText;
+    if (!spec || !spec.chat || !spec.text) return;
+    if (contents && contents.isDestroyed()) return;
+    if (uiSendWatcher) return;
+    const chat = String(spec.chat);
+    const text = String(spec.text);
+    // A command file turns the knob into a small scenario runner: rewrite the
+    // JSON between triggers instead of restarting the client.
+    const loadSpec = () => {
+      if (!spec.commandFile) return spec;
+      try {
+        return { ...spec, ...JSON.parse(fs.readFileSync(String(spec.commandFile), 'utf8')) };
+      } catch (error) {
+        log('warn', 'send-text command file:', error && error.message);
+        return spec;
+      }
+    };
+    const fire = async (tag) => {
+      const current = loadSpec();
+      const width = Math.max(1, Math.min(8, Number(current.count) || 1));
+      const once = () => (current.image
+        ? sendImageViaUi({
+          chat: String(current.chat),
+          image: String(current.image),
+          kind: current.kind === 'group' ? 'group' : 'private',
+          queueTimeoutMs: current.queueTimeoutMs,
+        })
+        : sendTextViaUi({
+          chat: String(current.chat),
+          text: String(current.text),
+          kind: current.kind === 'group' ? 'group' : 'private',
+          bounds: current.bounds,
+          queueTimeoutMs: current.queueTimeoutMs,
+          composerTimeoutMs: current.composerTimeoutMs,
+        }));
+      const results = await Promise.all(Array.from({ length: width }, once));
+      log('info', 'send-text result', tag, JSON.stringify(results));
+    };
+    const delay = Number(spec.delayMs || 4000);
+    const trigger = spec.triggerFile ? String(spec.triggerFile) : null;
+    uiSendWatcher = (async () => {
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      if (!trigger) {
+        await fire('once');
+        return;
+      }
+      // An existing trigger file is not a trigger: only a change fires, so a
+      // restart cannot inherit the previous run's mtime and send on boot.
+      let last = 0;
+      try {
+        const stat = fs.statSync(trigger);
+        last = stat.mtimeMs || 0;
+      } catch {
+        last = 0;
+      }
+      for (;;) {
+        try {
+          const stat = fs.statSync(trigger);
+          if (stat.mtimeMs && stat.mtimeMs !== last) {
+            last = stat.mtimeMs;
+            await fire('trigger');
+          }
+        } catch {
+          /* trigger not created yet */
+        }
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+    })().catch((error) => log('warn', 'send-text watcher failed:', error && error.message));
+  }
+
+  // ------------------------------------------------------ UI send channel
+  // T2.1 / D11: the only outbound path the host accepts is the client's own.
+  // A frame forged anywhere (main process or renderer) is answered `fail` even
+  // when the event, frame, command and payload are byte-identical to the real
+  // one, so the bot sends by driving the UI the way a person does.
+  //
+  // The contract that comes with it:
+  //   - the main window must be on screen and laid out (offscreen leaves the
+  //     editor at 0x0 and nothing is sent);
+  //   - the composer takes focus, so a human typing at the same time interleaves;
+  //   - the selectors are DOM-versioned: .recent-contact-item, .ck-content, Return;
+  //   - one message costs roughly 1-2 s (open + paint + type + submit).
+  //
+  // `chat` is a visible recent-contact name, because the UI opens chats by name.
+  // Everything goes through api.bot.rate before the first keystroke.
+
+  async function mainUiContents(timeoutMs = 20000) {
+    if (!electron || !electron.BrowserWindow) return null;
+    const deadline = Date.now() + timeoutMs;
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      for (const window of electron.BrowserWindow.getAllWindows()) {
+        try {
+          if (window.isDestroyed()) continue;
+          const contents = window.webContents;
+          if (!contents || contents.isDestroyed()) continue;
+          const url = String((contents.getURL && contents.getURL()) || '');
+          if (!url.includes('renderer/index.html')) continue;
+          const hash = String(await contents.executeJavaScript('String(location.hash || "")'));
+          if (/^#\/main/.test(hash)) return contents;
+        } catch {
+          /* window vanished mid-iteration */
+        }
+      }
+      if (Date.now() > deadline) return null;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+    return null;
+  }
+
+  async function openChatByName(contents, chat, timeoutMs = 40000) {
+    const name = String(chat || '');
+    if (!name) return { ok: false, code: 'chat-not-found', detail: 'chat name required' };
+    const deadline = Date.now() + timeoutMs;
+    const locate = `(() => {
+      const name = ${JSON.stringify(name)};
+      const rows = [...document.querySelectorAll('.recent-contact-item')].filter((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      const hits = rows
+        .filter((el) => (el.textContent || '').includes(name))
+        .map((el) => ({ el, text: String(el.textContent || '').trim() }));
+      // One chat can paint two rows (pinned + list). Identical text is the same
+      // chat; different texts are different chats and must not be guessed.
+      const distinct = [...new Set(hits.map((hit) => hit.text))];
+      if (distinct.length !== 1) return { ok: false, rows: rows.length, matches: distinct.length, hits: hits.length };
+      const r = hits[0].el.getBoundingClientRect();
+      return {
+        ok: true,
+        x: Math.round(r.left + r.width / 2),
+        y: Math.round(r.top + r.height / 2),
+        rows: rows.length,
+        hits: hits.length,
+      };
+    })()`;
+    let last = null;
+    while (Date.now() < deadline) {
+      if (contents.isDestroyed()) return { ok: false, code: 'no-window', detail: 'window destroyed' };
+      let found = null;
+      try {
+        found = await contents.executeJavaScript(locate);
+      } catch (error) {
+        log('debug', 'send-text locate failed:', error && error.message);
+      }
+      last = found;
+      if (found && found.ok) {
+        // The row listens for the mouse sequence; element.click() does nothing.
+        contents.sendInputEvent({ type: 'mouseDown', x: found.x, y: found.y, button: 'left', clickCount: 1 });
+        contents.sendInputEvent({ type: 'mouseUp', x: found.x, y: found.y, button: 'left', clickCount: 1 });
+        return { ok: true, x: found.x, y: found.y };
+      }
+      // Two rows carrying the same text is an operator mistake, not something to
+      // resolve by guessing: the wrong chat would receive the message.
+      if (found && found.matches > 1) {
+        return { ok: false, code: 'chat-ambiguous', detail: `matches=${found.matches}` };
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+    return {
+      ok: false,
+      code: 'chat-not-found',
+      detail: `rows=${(last && last.rows) || 0}`,
+    };
+  }
+
+  // Resize by a pixel and back: a real configure event forces Chromium to lay
+  // the chat pane out even when the window was considered occluded.
+  async function nudgeWindow(contents) {
+    const win = electron.BrowserWindow.fromWebContents(contents);
+    if (!win || win.isDestroyed()) return;
+    const box = win.getBounds();
+    win.setBounds({ ...box, width: box.width + 1 });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    win.setBounds(box);
+    win.moveTop();
+  }
+
+  async function submitComposer(contents, text, timeoutMs = 15000, onStall = null) {
+    const deadline = Date.now() + timeoutMs;
+    const startedAt = Date.now();
+    let stalled = false;
+    let prep = null;
+    while (Date.now() < deadline) {
+      // A window that is occluded by the client's own `#/blank` window stops
+      // laying the composer out. One nudge (resize + raise) is usually enough;
+      // more than that just burns the timeout.
+      if (!stalled && prep && !prep.ok && Date.now() - startedAt > 3000) {
+        stalled = true;
+        try {
+          if (onStall) await onStall();
+        } catch (error) {
+          log('debug', 'send-text relayout nudge failed:', error && error.message);
+        }
+      }
+      if (contents.isDestroyed()) return { ok: false, code: 'no-window', detail: 'window destroyed' };
+      try {
+        prep = await contents.executeJavaScript(`(() => {
+          const editors = [...document.querySelectorAll('.ck-content, [contenteditable="true"]')]
+            .map((el) => ({ el, r: el.getBoundingClientRect() }))
+            .filter((item) => item.r.width > 100 && item.r.height > 10);
+          if (!editors.length) return { ok: false, reason: 'editor-zero-size' };
+          const el = editors[0].el;
+          el.focus();
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          range.collapse(false);
+          const selection = window.getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+          return { ok: true, via: String(el.className || '').slice(0, 40) };
+        })()`);
+      } catch (error) {
+        log('debug', 'send-text composer probe failed:', error && error.message);
+      }
+      if (prep && prep.ok) break;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    if (!prep || !prep.ok) {
+      return { ok: false, code: 'composer-empty', detail: (prep && prep.reason) || 'editor-missing' };
+    }
+    contents.insertText(String(text));
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    let typed = 0;
+    try {
+      typed = Number(await contents.executeJavaScript(`(() => {
+        const el = document.querySelector('.ck-content');
+        return el ? String(el.innerText || el.value || '').length : 0;
+      })()`));
+    } catch {
+      typed = 0;
+    }
+    // "insertText did not land" is its own failure: the composer stayed empty,
+    // so nothing was submitted (T2.2 needs this distinction for paste).
+    if (!typed) return { ok: false, code: 'composer-empty', detail: 'insertText dropped' };
+    contents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
+    contents.sendInputEvent({ type: 'char', keyCode: '\r' });
+    contents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
+    return { ok: true, via: prep.via, len: typed };
+  }
+
+  // One sendText at a time: the composer is a single shared resource, and two
+  // overlapping calls would interleave keystrokes into the wrong chat.
+  // A caller that has to wait is bounded by queueTimeoutMs; the caller that
+  // finds the channel idle never waits, so a slow but legitimate send cannot
+  // time itself out.
+  const uiSendQueue = [];
+  let uiSendRunning = false;
+
+  function drainUiSend() {
+    const next = uiSendQueue.shift();
+    if (!next) return;
+    if (next.timer) clearTimeout(next.timer);
+    uiSendRunning = true;
+    Promise.resolve()
+      .then(next.task)
+      .then(
+        (value) => next.resolve(value),
+        (error) => next.resolve({ ok: false, code: 'no-window', detail: `threw: ${error && error.message}` }),
+      )
+      .then(() => {
+        uiSendRunning = false;
+        drainUiSend();
+      });
+  }
+
+  function withUiSendLock(waitMs, task) {
+    if (!uiSendRunning && uiSendQueue.length === 0) {
+      uiSendRunning = true;
+      return Promise.resolve()
+        .then(task)
+        .catch((error) => ({ ok: false, code: 'no-window', detail: `threw: ${error && error.message}` }))
+        .then((value) => {
+          uiSendRunning = false;
+          drainUiSend();
+          return value;
+        });
+    }
+    return new Promise((resolve) => {
+      const entry = { task, resolve, timer: null };
+      const timeoutMs = Number(waitMs) || 0;
+      if (timeoutMs > 0) {
+        entry.timer = setTimeout(() => {
+          const index = uiSendQueue.indexOf(entry);
+          if (index !== -1) uiSendQueue.splice(index, 1);
+          resolve({ ok: false, code: 'busy', detail: `waited ${timeoutMs}ms` });
+        }, timeoutMs);
+        if (entry.timer && typeof entry.timer.unref === 'function') entry.timer.unref();
+      }
+      uiSendQueue.push(entry);
+    });
+  }
+
+  // Public send for the bot surface. Returns a plain result; nothing throws for
+  // an expected failure (rate limit, no window, chat not visible).
+  async function sendTextViaUi(spec) {
+    const chat = String((spec && spec.chat) || '');
+    const text = String((spec && spec.text) || '');
+    const kind = (spec && spec.kind) === 'group' ? 'group' : 'private';
+    const fail = (code, extra) => ({ ok: false, code, chat, len: 0, cost: 'ui', ...(extra || {}) });
+    if (!chat) return fail('chat-not-found', { detail: 'chat name required' });
+    if (!text) return fail('empty-text');
+
+    const uiConfig = config.bot && config.bot.ui ? config.bot.ui : {};
+    // queueTimeoutMs / bounds can be overridden per call so a test can exercise
+    // busy and composer-empty without editing the config and restarting.
+    const queueTimeoutMs = Number((spec && spec.queueTimeoutMs) || uiConfig.queueTimeoutMs) || 0;
+    const boundsOverride = spec && Array.isArray(spec.bounds) ? spec.bounds : null;
+    const composerTimeoutMs = Number((spec && spec.composerTimeoutMs) || uiConfig.composerTimeoutMs)
+      || 15000;
+    const result = await withUiSendLock(queueTimeoutMs, async () => {
+      // Pace first: a rate-limited call must not open a chat or touch the
+      // composer. A failure below refunds the token (see the end of the task).
+      const ticket = botRate.take(kind);
+      if (!ticket.ok) return fail('rate-limited', { waitMs: ticket.waitMs });
+      let refund = true;
+      try {
+        const contents = await mainUiContents();
+        if (!contents) return fail('no-window', { detail: 'no #/main window yet' });
+        // An occluded or parked window leaves the composer at 0x0 (D11's first
+        // cost). Bring it to the front, and to bot.ui.bounds when configured.
+        try {
+          const win = electron.BrowserWindow.fromWebContents(contents);
+          if (win && !win.isDestroyed()) {
+            const bounds = boundsOverride
+              || ((uiConfig.bounds || (config.test && config.test.windowBounds)) || null);
+            if (Array.isArray(bounds) && bounds.length >= 4) {
+              win.setBounds({
+                x: Number(bounds[0]),
+                y: Number(bounds[1]),
+                width: Number(bounds[2]),
+                height: Number(bounds[3]),
+              });
+            }
+            // Always show/focus: in bot mode nothing else ever presents the
+            // window, and a never-presented window keeps the composer at 0x0.
+            win.show();
+            win.focus();
+            win.moveTop();
+            // The client keeps a same-size `#/blank` window that can sit on top
+            // and freeze this window's layout (composer 0x0). A one-shot
+            // always-on-top flip is the reliable way to get above it; it is
+            // undone immediately so the bot does not fight the user's focus.
+            try {
+              win.setAlwaysOnTop(true);
+              win.setAlwaysOnTop(false);
+            } catch {
+              /* platform without always-on-top */
+            }
+          }
+        } catch (error) {
+          log('debug', 'send-text window raise failed:', error && error.message);
+        }
+        const opened = await openChatByName(contents, chat);
+        if (!opened.ok) return fail(opened.code, { detail: opened.detail });
+        await new Promise((resolve) => setTimeout(resolve, 900));
+        const submitted = await submitComposer(contents, text, composerTimeoutMs, () => nudgeWindow(contents));
+        if (!submitted.ok) return fail(submitted.code, { detail: submitted.detail, windowId: contents.id });
+        refund = false; // the message really left: the token is spent
+        log('info', 'send-text', 'submitted', `len=${submitted.len}`, `chat=${chat}`, `wid=${contents.id}`);
+        return { ok: true, code: 'ok', chat, len: submitted.len || 0, windowId: contents.id, cost: 'ui' };
+      } finally {
+        if (refund) botRate.refund(kind);
+      }
+    });
+    if (!result.ok) log('info', 'send-text', `failed: ${result.code}`, result.detail || '', `chat=${chat}`);
+    return result;
   }
 
   // Test-only: dump the message container structure so selectors are based on
@@ -2302,6 +2951,25 @@
     if (!electron || !electron.app) return;
     if (config.mode === 'bot') {
       log('info', 'bot mode: renderer UI disabled');
+      // No UI is injected, but every down frame still has to reach the bridge:
+      // the data plane (store/identity) and the socket both read from it.
+      try {
+        if (kernelBridge) {
+          for (const window of electron.BrowserWindow.getAllWindows()) {
+            if (window && window.webContents) kernelBridge.wrapContents(window.webContents);
+          }
+          electron.app.on('web-contents-created', (_event, contents) => {
+            try {
+              kernelBridge.wrapContents(contents);
+            } catch (error) {
+              log('warn', 'bot mode frame tap:', error && error.message);
+            }
+          });
+          log('info', 'bot mode: frame tap on');
+        }
+      } catch (error) {
+        log('warn', 'bot mode frame tap failed:', error && error.message);
+      }
       return;
     }
     if (config.ui && config.ui.enabled === false) {
@@ -2490,6 +3158,9 @@
       transport: config.bot.transport.type,
       rate: botRate.limits,
       rpc: config.bot.rpc,
+      // D11: text and images leave through the UI channel, paced by bot.rate.
+      sendText: (spec) => sendTextViaUi(spec),
+      sendImage: (spec) => sendImageViaUi(spec),
     }),
     // Route-scoped renderer contributions for a given hash; also the seam the
     // harness uses to verify routing without an Electron window.
@@ -2512,10 +3183,14 @@
         ipcMain: electron && electron.ipcMain,
         log,
         dispatch: dispatchKernel,
+        dumpFrame: config.test && config.test.frameDump ? dumpFrameShape : null,
       });
       if (bridge.install()) {
         kernelBridge = bridge;
         log('info', 'kernel bridge installed');
+        if (config.test && config.test.frameDump) {
+          log('info', 'frame dump on', path.join(paths.root, 'frame-dump.jsonl'));
+        }
         try {
           const createRpc = require(path.join(__dirname, 'kernel-rpc.js'));
           kernelRpc = createRpc({
@@ -2527,6 +3202,7 @@
             maxPending: config.bot.rpc.maxPending,
           });
           log('info', 'kernel rpc ready');
+      if (config.mode === 'bot') startBotDataPlane();
         } catch (error) {
           log('warn', 'kernel rpc failed:', error && error.message);
         }
