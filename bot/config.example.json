@@ -1,0 +1,19 @@
+{
+  "log": "info",
+  "bridge": {
+    "socket": "~/.oicq/bot.sock",
+    "token": "~/.oicq/bot.token",
+    "timeoutMs": 10000
+  },
+  "onebot": {
+    "accessToken": "",
+    "exclusiveWriter": false,
+    "imagePathMap": {},
+    "imageOrigins": [],
+    "statePath": "bot/.state.json",
+    "http": { "enabled": true, "host": "127.0.0.1", "port": 6700 },
+    "wsForward": { "enabled": true, "host": "127.0.0.1", "port": 6700, "path": "/" },
+    "wsReverse": { "urls": [] },
+    "heartbeatMs": 15000
+  }
+}

@@ -129,6 +129,33 @@ check('re-ingesting after eviction can re-add (no phantom duplicate)', () => {
   assert.strictEqual(again.duplicates, 0);
 });
 
+check('nested quote snapshots are not new messages but sibling sends still count', () => {
+  const store = createBotStore();
+  const quote = { ...record(2, '200001'), msgType: 9, records: [record(0, '200001')] };
+  const sibling = record(4, '200001');
+  const records = store.frameRecords({ payload: [{ msgList: [quote, sibling] }] });
+  assert.deepStrictEqual(store.ingest(records, 'onAddSendMsg').added, [quote.msgId, sibling.msgId]);
+  assert.strictEqual(store.get(quote.records[0].msgId), null);
+});
+
+check('an unsafe numeric quoted ID never becomes a rounded reply target', () => {
+  const store = createBotStore();
+  const item = record(1, '200001');
+  item.elements = [{ elementType: 7, replyElement: { replayMsgId: 2 ** 60 } }];
+  store.ingest([item], 'recv');
+  assert.strictEqual(store.get(item.msgId).elems[0].sourceMsgId, null);
+});
+
+check('provisional sequence zero, sender changes and unsafe IDs cannot alias sends', () => {
+  const store = createBotStore();
+  const a = record(1, '200001', 0);
+  const b = { ...a, msgId: '8000000000000000001' };
+  const c = { ...a, msgId: '8000000000000000002', msgSeq: '7' };
+  const d = { ...c, msgId: '8000000000000000003', senderUid: 'u_B' };
+  const result = store.ingest([a, b, c, d, { ...a, msgId: '0' }, { ...a, msgId: 2 ** 60 }], 'recv');
+  assert.deepStrictEqual(result.added, [a.msgId, b.msgId, c.msgId, d.msgId]);
+});
+
 check('same message under a new id becomes an alias, not a second event', () => {
   const store = createBotStore();
   const first = record(0, '200001', 42);
@@ -197,6 +224,30 @@ check('snapshot/restore keeps messages, peers and gaps; re-ingest is a no-op', (
     const loaded = await reopened.load();
     assert.strictEqual(loaded.restored, 2);
     assert.strictEqual(reopened.recent('200001', 5).length, 2);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  await checkAsync('persistence drops message.raw and element.raw', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oicq-store-'));
+    const file = path.join(dir, 'bot-store.json');
+    const store = createBotStore({ persistPath: file });
+    // A real msgList item is ~4 KB of nested nulls; ten of them are enough to
+    // show the difference without building a fake multi-megabyte fixture.
+    const fat = record(0, '200002');
+    fat.raw = { pads: Array.from({ length: 400 }, () => ({ a: null, b: null, c: null })) };
+    fat.elems = [{ type: 'text', text: 'hi', raw: { pads: Array.from({ length: 200 }, () => null) } }];
+    store.ingest([fat], 'recv');
+    const inline = JSON.stringify(store.snapshot().messages[0].message).length;
+    assert.ok(inline < 500, `snapshot keeps raw (${inline} bytes)`);
+    assert.strictEqual(await store.flush(), true);
+    const bytes = fs.statSync(file).size;
+    assert.ok(bytes < 2000, `store file grew to ${bytes} bytes`);
+    const reopened = createBotStore({ persistPath: file });
+    assert.strictEqual((await reopened.load()).restored, 1);
+    const back = reopened.get(fat.msgId);
+    assert.strictEqual(back.raw, null, 'raw is null after a disk round-trip');
+    assert.strictEqual(back.elems[0].raw, undefined, 'element raw is not persisted');
+    assert.strictEqual(back.elems[0].text, 'hi', 'the normalised element survives');
     fs.rmSync(dir, { recursive: true, force: true });
   });
 

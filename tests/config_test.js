@@ -53,6 +53,59 @@ check('bot mode applies the preset', () => {
   assert.strictEqual(config.capture.enabled, false);
   assert.deepStrictEqual(config.bot.builtins, ['no-update', 'kernel-capture', 'bot-bridge']);
   assert.strictEqual(config.bot.login.mode, 'frames');
+  // Yielding to another device is the default: a kick never logs back in.
+  assert.strictEqual(config.bot.login.kickPolicy, 'stay');
+  assert.strictEqual(config.bot.login.reloginDelaySec, 0);
+  assert.strictEqual(config.bot.login.reloginWindowSec, 600);
+  assert.strictEqual(config.bot.login.autoLoginOnStart, true);
+});
+
+check('login kick policy is validated like any other bot value', () => {
+  const defaults = normalize({});
+  assert.strictEqual(defaults.bot.login.kickPolicy, 'stay');
+
+  const relogin = normalize({
+    mode: 'bot',
+    bot: { login: { kickPolicy: 'relogin', reloginDelaySec: 120, reloginWindowSec: 60, autoLoginOnStart: false } },
+  });
+  assert.strictEqual(relogin.bot.login.kickPolicy, 'relogin');
+  assert.strictEqual(relogin.bot.login.reloginDelaySec, 120);
+  assert.strictEqual(relogin.bot.login.reloginWindowSec, 60);
+  assert.strictEqual(relogin.bot.login.autoLoginOnStart, false);
+
+  const probe = normalize({ bot: { login: { probeTimeoutMs: 1 } } });
+  assert.strictEqual(probe.bot.login.probeTimeoutMs, 1);
+  assert.strictEqual(normalize({}).bot.login.probeTimeoutMs, 4000);
+
+  const bad = normalize({
+    bot: { login: { kickPolicy: 'fight', reloginDelaySec: -1, reloginWindowSec: 1e9, autoLoginOnStart: 'yes' } },
+  });
+  assert.strictEqual(bad.bot.login.kickPolicy, 'stay');
+  assert.strictEqual(bad.bot.login.reloginDelaySec, 0);
+  assert.strictEqual(bad.bot.login.reloginWindowSec, 600);
+  assert.strictEqual(bad.bot.login.autoLoginOnStart, true);
+  assert.ok(bad.__warnings.some((line) => line.includes('bot.login.kickPolicy')));
+  assert.ok(bad.__warnings.some((line) => line.includes('bot.login.reloginDelaySec')));
+  assert.ok(bad.__warnings.some((line) => line.includes('bot.login.autoLoginOnStart')));
+});
+
+check('deferPolicy is login by default and hold when asked', () => {
+  // The default must keep the historical boot: an unreadable kick flag does
+  // not stop `autoLoginOnStart`.
+  assert.strictEqual(normalize({}).bot.login.deferPolicy, 'login');
+  assert.strictEqual(normalize({ mode: 'bot' }).bot.login.deferPolicy, 'login');
+
+  const hold = normalize({ mode: 'bot', bot: { login: { deferPolicy: 'hold' } } });
+  assert.strictEqual(hold.bot.login.deferPolicy, 'hold');
+  assert.deepStrictEqual(hold.__warnings.filter((line) => line.includes('deferPolicy')), []);
+
+  const bad = normalize({ mode: 'bot', bot: { login: { deferPolicy: 'HOLD' } } });
+  assert.strictEqual(bad.bot.login.deferPolicy, 'login');
+  assert.ok(bad.__warnings.some((line) => line.includes('bot.login.deferPolicy')));
+
+  const notString = normalize({ mode: 'bot', bot: { login: { deferPolicy: true } } });
+  assert.strictEqual(notString.bot.login.deferPolicy, 'login');
+  assert.ok(notString.__warnings.some((line) => line.includes('bot.login.deferPolicy')));
 });
 
 check('bot mode wins over conflicting user values and reports it', () => {
@@ -138,6 +191,17 @@ check('0 means unlimited for rate limits', () => {
   const config = normalize({ bot: { rate: { privatePerSecond: 0, groupPerMinute: 0 } } });
   assert.strictEqual(config.bot.rate.privatePerSecond, 0);
   assert.strictEqual(config.bot.rate.groupPerMinute, 0);
+});
+
+check('send queue and chat lookup knobs keep sane bounds', () => {
+  const out = normalize({ mode: 'bot', bot: { ui: { queueMax: 0, chatLookupMs: 10, chatMissTtlMs: -5 } } });
+  assert.equal(out.bot.ui.queueMax, 16);
+  assert.equal(out.bot.ui.chatLookupMs, 8000);
+  assert.equal(out.bot.ui.chatMissTtlMs, 60000);
+  const tuned = normalize({ mode: 'bot', bot: { ui: { queueMax: 4, chatLookupMs: 3000, chatMissTtlMs: 0 } } });
+  assert.equal(tuned.bot.ui.queueMax, 4);
+  assert.equal(tuned.bot.ui.chatLookupMs, 3000);
+  assert.equal(tuned.bot.ui.chatMissTtlMs, 0);
 });
 
 check('modes are exactly common and bot', () => {

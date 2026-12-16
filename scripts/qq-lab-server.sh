@@ -4,8 +4,22 @@ set -Eeuo pipefail
 BIN_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 LAB_ROOT=$(dirname -- "$BIN_DIR")
 readonly BIN_DIR LAB_ROOT
-readonly UNIT=oicq-lab-qq.service
-readonly UNIT_DESCRIPTION="Isolated oicq-lab QQ test session"
+# One lab root per QQ build under test. The install directory decides the unit
+# name, so a second root (qq-appimage-3.2.35, for example) can run next to the
+# first one instead of fighting over a single transient unit. The description
+# carries the root path: `unit_is_ours` uses it to refuse to touch a unit that
+# belongs to something else.
+readonly INSTANCE=${LAB_ROOT##*/}
+if [[ "$INSTANCE" == "oicq-lab" || "$INSTANCE" == "." || "$INSTANCE" == "/" ]]; then
+    readonly UNIT=oicq-lab-qq.service
+    readonly LEGACY_DESCRIPTION="Isolated oicq-lab QQ test session"
+else
+    suffix=$(printf '%s' "${INSTANCE#oicq-lab-}" | tr -c 'a-zA-Z0-9' '-' | sed -e 's/-\{2,\}/-/g' -e 's/^-//' -e 's/-*$//' | cut -c1-24)
+    [[ -n "$suffix" ]] || suffix=$(printf '%s' "$LAB_ROOT" | sha256sum | cut -c1-8)
+    readonly UNIT="oicq-lab-qq-$suffix.service"
+    readonly LEGACY_DESCRIPTION=""
+fi
+readonly UNIT_DESCRIPTION="Isolated oicq-lab QQ test session ($LAB_ROOT)"
 umask 077
 
 die() {
@@ -15,18 +29,37 @@ die() {
 
 usage() {
     printf '%s\n' 'Usage: qqctl prepare|build|test|start|stop|restart|status|logs|shot|stream|vnc|move|click|key|type|eval'
+    printf '%s\n' 'Env: OICQ_LAB_PRELOAD=<path to oicq.so> runs the client against that injector'
 }
 
 unit_is_ours() {
-    [[ $(systemctl --user show "$UNIT" -p Transient --value 2>/dev/null) == yes ]] &&
-        [[ $(systemctl --user show "$UNIT" -p Description --value 2>/dev/null) == "$UNIT_DESCRIPTION" ]]
+    local description
+    [[ $(systemctl --user show "$UNIT" -p Transient --value 2>/dev/null) == yes ]] || return 1
+    description=$(systemctl --user show "$UNIT" -p Description --value 2>/dev/null) || return 1
+    [[ "$description" == "$UNIT_DESCRIPTION" ]] && return 0
+    # Units started before the root was part of the description stay adoptable.
+    [[ -n "$LEGACY_DESCRIPTION" && "$description" == "$LEGACY_DESCRIPTION" ]]
+}
+
+# A session is the client this root started, whoever started it: `qqctl start`
+# (a transient unit) or a copied deploy unit (oicq-qq-lab.service) both end in
+# `_run` → `_client`, which records its pid next to the display files. Keying on
+# the unit alone made every UI command fail against the resident deployment.
+session_alive() {
+    local pid display
+    [[ -s "$LAB_ROOT/run/session.pid" && -s "$LAB_ROOT/run/display" && -s "$LAB_ROOT/run/xauthority" ]] || return 1
+    pid=$(<"$LAB_ROOT/run/session.pid")
+    display=$(<"$LAB_ROOT/run/display")
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    [[ "$display" =~ ^:[0-9]+$ ]] || return 1
+    [[ -S "/tmp/.X11-unix/X${display#:}" ]]
 }
 
 require_session() {
-    if ! unit_is_ours || ! systemctl --user is-active --quiet "$UNIT"; then
+    if ! session_alive; then
         die 'the QQ test session is not running'
     fi
-    [[ -s "$LAB_ROOT/run/display" && -s "$LAB_ROOT/run/xauthority" ]] || die 'the X11 display is not ready'
     DISPLAY=$(<"$LAB_ROOT/run/display")
     XAUTHORITY=$(<"$LAB_ROOT/run/xauthority")
     export DISPLAY XAUTHORITY
@@ -87,7 +120,8 @@ test_one() {
 start() {
     local state attempt
     local required
-    for required in "$LAB_ROOT/client/qq" "$LAB_ROOT/build/oicq.so" "$LAB_ROOT/bin/Xvfb" "$LAB_ROOT/bin/xvfb-run" "$LAB_ROOT/bin/qq-x11-input"; do
+    local preload=${OICQ_LAB_PRELOAD:-$LAB_ROOT/build/oicq.so}
+    for required in "$LAB_ROOT/client/qq" "$preload" "$LAB_ROOT/bin/Xvfb" "$LAB_ROOT/bin/xvfb-run" "$LAB_ROOT/bin/qq-x11-input"; do
         [[ -x "$required" ]] || die "required file not found: $required"
     done
     if unit_is_ours && systemctl --user is-active --quiet "$UNIT"; then
@@ -96,9 +130,10 @@ start() {
     fi
     state=$(systemctl --user show "$UNIT" -p LoadState --value 2>/dev/null)
     [[ "$state" == not-found ]] || die "unit $UNIT already exists; refusing to replace it"
-    rm -f -- "$LAB_ROOT/run/display" "$LAB_ROOT/run/xauthority"
+    rm -f -- "$LAB_ROOT/run/display" "$LAB_ROOT/run/xauthority" "$LAB_ROOT/run/session.pid"
     systemd-run --user --quiet --collect --unit "$UNIT" --description "$UNIT_DESCRIPTION" \
         --property=KillMode=control-group --property=TimeoutStopSec=10 \
+        ${OICQ_LAB_PRELOAD:+--setenv=OICQ_LAB_PRELOAD="$OICQ_LAB_PRELOAD"} \
         "$LAB_ROOT/bin/qqctl" _run
     attempt=0
     while ((attempt < 20)); do
@@ -113,17 +148,21 @@ start() {
 }
 
 stop() {
-    if ! unit_is_ours; then
-        printf '%s\n' 'QQ test session is not running.'
+    if unit_is_ours; then
+        systemctl --user stop "$UNIT"
+        printf '%s\n' 'QQ test session stopped.'
         return 0
     fi
-    systemctl --user stop "$UNIT"
-    printf '%s\n' 'QQ test session stopped.'
+    if session_alive; then
+        die "the session on $LAB_ROOT was not started by qqctl (pid $(<"$LAB_ROOT/run/session.pid")); stop its unit instead"
+    fi
+    printf '%s\n' 'QQ test session is not running.'
 }
 
 status() {
     require_session
-    printf 'QQ test session: running\nDisplay: %s\nLogs: %s/logs/session.log\n' "$DISPLAY" "$LAB_ROOT"
+    printf 'QQ test session: running (pid %s) on %s\nLogs: %s/logs/session.log\n' \
+        "$(<"$LAB_ROOT/run/session.pid")" "$DISPLAY" "$LAB_ROOT"
 }
 
 run_session() {
@@ -140,12 +179,13 @@ run_session() {
 }
 
 run_client() {
+    printf '%s\n' "$$" >"$LAB_ROOT/run/session.pid"
     printf '%s\n' "$DISPLAY" >"$LAB_ROOT/run/display"
     printf '%s\n' "$XAUTHORITY" >"$LAB_ROOT/run/xauthority"
     cd -- "$LAB_ROOT/client"
     exec env APPDIR="$LAB_ROOT/client" \
         LD_LIBRARY_PATH="$LAB_ROOT/client${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-        LD_PRELOAD="$LAB_ROOT/build/oicq.so" \
+        LD_PRELOAD="${OICQ_LAB_PRELOAD:-$LAB_ROOT/build/oicq.so}" \
         "$LAB_ROOT/client/qq" --no-sandbox --disable-gpu
 }
 

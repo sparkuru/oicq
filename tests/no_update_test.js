@@ -112,9 +112,17 @@ const api = {
     },
   },
 };
+// Supply the fixture build even on CI hosts without QQ. Never read a
+// developer's installed application or per-user update metadata.
+const appPath = path.join(__dirname, 'fixture-app');
 const host = {
-  require: (name) => require(name),
-  electron: null,
+  require: (name) => name === 'node:fs' ? {
+    readFileSync(file) {
+      if (file !== path.join(appPath, 'application.json')) throw Error('unexpected fixture path');
+      return JSON.stringify({ version: VERSION });
+    },
+  } : require(name),
+  electron: { app: { getAppPath: () => appPath } },
   paths: { root: process.cwd() },
 };
 
@@ -124,7 +132,7 @@ const instance = noUpdate(api, host);
 
 check('activates without the kernel bridge being the only path', () => {
   assert.ok(instance && typeof instance.dispose === 'function');
-  assert.strictEqual(typeof instance.internals.version, 'string');
+  assert.strictEqual(instance.internals.version, VERSION);
   assert.ok(instance.renderer.includes('qqpatch\\.gtimg\\.cn'));
 });
 
@@ -198,13 +206,16 @@ check('an already-loaded wrapper.node in the module cache is replaced', () => {
     },
   };
   const second = noUpdate(api, host);
-  let seen = null;
-  require.cache[fakeFile].exports.nodeIKernelUnitedConfigService.loadUnitedConfig({}, (reply) => {
-    seen = JSON.parse(reply.configData).releaseVersion;
-  });
-  assert.strictEqual(seen, second.internals.version);
-  second.dispose();
-  delete Module._cache[fakeFile];
+  try {
+    let seen = null;
+    require.cache[fakeFile].exports.nodeIKernelUnitedConfigService.loadUnitedConfig({}, (reply) => {
+      seen = JSON.parse(reply.configData).releaseVersion;
+    });
+    assert.strictEqual(seen, second.internals.version);
+  } finally {
+    second.dispose();
+    delete Module._cache[fakeFile];
+  }
 });
 
 check('an unparseable update config is reported once, not silently ignored', () => {

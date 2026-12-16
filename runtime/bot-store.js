@@ -15,7 +15,7 @@
 // One trap the real traffic teaches: the client can hand the *same* message
 // with different msgIds across sessions (three ids observed for one group
 // message, same seq and msgTime). So there is a second identity: if a new id
-// arrives for an existing (peer, seq, msgTime), it becomes an alias of the
+// arrives for an existing (chatType, peer, sender, nonzero seq, msgTime), it becomes an alias of the
 // stored message — resolvable by id, but never a second event.
 //
 // It also answers the questions the OneBot layer needs:
@@ -70,6 +70,23 @@ function compareOrder(a, b) {
   return compareNumeric(left, right);
 }
 
+// Unwrap transport envelopes, stopping at each complete message. In QQ
+// 3.2.18 a reply's records[] contains a snapshot of the quoted message,
+// sometimes under a different ID. It is not a second delivery.
+function frameRecords(payload) {
+  const records = [];
+  function visit(value) {
+    if (!value || typeof value !== 'object') return;
+    if (Array.isArray(value.elements) && value.msgId !== undefined) {
+      records.push(value);
+      return;
+    }
+    for (const item of Object.values(value)) visit(item);
+  }
+  visit(payload);
+  return records;
+}
+
 function createBotStore(options = {}) {
   const capacity = Math.max(16, Number(options.capacity) || DEFAULT_CAPACITY);
   const persistPath = options.persistPath ? String(options.persistPath) : null;
@@ -80,7 +97,7 @@ function createBotStore(options = {}) {
 
   // msgId → entry { message, order, source, at }
   const messages = new Map();
-  // canonical key (peer|seq|time) → msgId, catches the same message under a new id
+  // canonical key (chatType, peer, sender, seq, time) → msgId, catches the same message under a new id
   const canonical = new Map();
   // alias msgId → canonical msgId
   const aliases = new Map();
@@ -88,7 +105,9 @@ function createBotStore(options = {}) {
   const seqIndex = new Map();
   // peer → { lastSeq, gaps: [{ from, to }] }
   const peers = new Map();
-  const stats = { ingested: 0, added: 0, duplicates: 0, aliases: 0, evicted: 0, conflicts: 0, gaps: 0 };
+  const stats = {
+    ingested: 0, added: 0, updated: 0, duplicates: 0, aliases: 0, evicted: 0, conflicts: 0, gaps: 0,
+  };
 
   let dirty = false;
   let flushTimer = null;
@@ -125,8 +144,8 @@ function createBotStore(options = {}) {
   }
 
   function canonicalKey(message, order) {
-    if (!order.seq || !order.time) return null;
-    return `${message.peerUid || ''}|${order.seq}|${order.time}`;
+    if (!order.seq || order.seq === '0' || !order.time || !message.senderUid || !message.peerUid) return null;
+    return JSON.stringify([message.chatType, message.peerUid, message.senderUid, order.seq, order.time]);
   }
 
   function touchOrder() {
@@ -189,23 +208,46 @@ function createBotStore(options = {}) {
   }
 
   function toMessage(record) {
-    return record && record.elems ? record : normalizeMessage(record);
+    const message = record && record.elems ? record : normalizeMessage(record);
+    // Reject reply IDs already rounded by JSON parsing before the normalizer
+    // converts them to decimal strings. Keep the rest of the message usable.
+    for (const element of message.elems || []) {
+      if (element.type !== 'reply') continue;
+      const id = element.raw?.replyElement?.replayMsgId ?? element.sourceMsgId;
+      if (typeof id === 'number' && !Number.isSafeInteger(id)) element.sourceMsgId = null;
+    }
+    return message;
   }
 
   // Ingest one batch. `source` is a label ('recv' | 'aio' | 'recall-cache' | …)
   // and is only recorded for diagnostics.
   function ingest(records, source) {
     const list = Array.isArray(records) ? records : (records ? [records] : []);
-    const result = { source: source || null, added: [], duplicates: 0, aliases: 0, gaps: [], self: [] };
+    const result = {
+      source: source || null, added: [], updated: [], duplicates: 0, aliases: 0, gaps: [], self: [],
+    };
     for (const record of list) {
+      const rawId = record && (record.msgId ?? record.messageId);
+      if (typeof rawId === 'number' && !Number.isSafeInteger(rawId)) continue;
       const message = toMessage(record);
       const msgId = message && message.msgId ? String(message.msgId) : null;
-      if (!msgId) continue;
+      if (!msgId || msgId === '0') continue;
       stats.ingested += 1;
       const peer = message.peerUid || '';
       const order = orderOf(message);
 
       if (messages.has(msgId) || aliases.has(msgId)) {
+        // A recall arrives as the same msgId with `msgType: 5` and a gray-tip
+        // element. It is not a new message, but the stored copy has to change
+        // or `get_msg` keeps reporting text that no longer exists.
+        const existing = messages.get(msgId) || messages.get(aliases.get(msgId));
+        if (existing && Number(message.msgType) === 5 && Number(existing.message.msgType) !== 5) {
+          existing.message = { ...existing.message, msgType: 5, elems: message.elems, raw: message.raw };
+          result.updated.push(msgId);
+          stats.updated += 1;
+          dirty = true;
+          continue;
+        }
         stats.duplicates += 1;
         result.duplicates += 1;
         continue;
@@ -214,6 +256,7 @@ function createBotStore(options = {}) {
       const key = canonicalKey(message, order);
       if (key && canonical.has(key)) {
         aliases.set(msgId, canonical.get(key));
+        dirty = true;
         stats.aliases += 1;
         result.aliases += 1;
         continue;
@@ -323,10 +366,26 @@ function createBotStore(options = {}) {
   }
 
   // ------------------------------------------------------------ persistence
+  // `message.raw` is the whole kernel record: a real msgList item is several KB
+  // of nested nulls, so 2000 of them are tens of megabytes and every flush pays
+  // a full stringify + rename for data nothing reads back. The persisted copy
+  // keeps the normalised model only; `raw` is recoverable from the kernel by
+  // msgId when a caller actually needs the original.
+  function leanForDisk(message) {
+    if (!message || typeof message !== 'object') return message;
+    const { raw, ...rest } = message;
+    const elems = (rest.elems || []).map((element) => {
+      if (!element || typeof element !== 'object') return element;
+      const { raw: elementRaw, ...keep } = element;
+      return keep;
+    });
+    return { ...rest, elems, raw: null };
+  }
+
   function snapshot() {
     const list = [];
     for (const entry of messages.values()) {
-      list.push({ source: entry.source, at: entry.at, message: entry.message });
+      list.push({ source: entry.source, at: entry.at, message: leanForDisk(entry.message) });
     }
     const peerList = [];
     for (const [key, state] of peers.entries()) {
@@ -410,6 +469,7 @@ function createBotStore(options = {}) {
   }
 
   return {
+    frameRecords,
     ingest,
     get,
     bySeq,

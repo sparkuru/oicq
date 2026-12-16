@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Per-account client launcher. The controller (`qqctl _run`) exports that
+# account's HOME, starts its own xvfb + dbus and execs the client with the
+# injector, so two instances never share a display, a profile or a socket.
+set -euo pipefail
+label=${1:?instance label missing}
+: "${OICQ_LAB_CTL:?OICQ_LAB_CTL missing — is ~/.config/oicq/${label}.env installed?}"
+exec "$OICQ_LAB_CTL" _run

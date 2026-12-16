@@ -27,6 +27,7 @@ PAYLOAD = [
     ("message.js", "message.js"),
     ("bot-store.js", "bot-store.js"),
     ("identity.js", "identity.js"),
+    ("login-policy.js", "login-policy.js"),
 ]
 
 

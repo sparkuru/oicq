@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Service commands for a local QQ + optional Kisara installation.
+set -Eeuo pipefail
+
+main() {
+    local here data role
+    here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+    data=${OICQ_DATA:-"$HOME/.local/share/oicq-pve"}
+    role=${1:-}
+    case "$role" in
+    qq | kisara) shift ;;
+    *)
+        echo 'Usage: stack {qq|kisara} <docker compose arguments...>' >&2
+        return 2
+        ;;
+    esac
+    if [[ "$role" == qq ]]; then
+        exec docker compose --env-file "$data/compose.env" -f "$here/oicq.compose.yaml" "$@"
+    fi
+    exec docker compose --env-file "$data/compose.env" --project-directory "$data/kisara" \
+        -f "$here/kisara-local.compose.yaml" "$@"
+}
+
+main "$@"

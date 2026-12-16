@@ -100,6 +100,7 @@ check('gray tip is hidden and never a transport segment', () => {
   assert.strictEqual(message.elems[0].type, 'grayTip');
   assert.strictEqual(message.elems[0].hidden, true);
   assert.strictEqual(message.elems[0].subType, 1);
+  assert.deepStrictEqual(message.elems[0].revoke, { operatorUid: 'u_SENDER', origMsgSenderUid: 'u_SENDER' });
   assert.deepStrictEqual(visibleElems(message), []);
   assert.strictEqual(message.text, '');
   assert.strictEqual(message.plain, '');

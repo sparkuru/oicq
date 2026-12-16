@@ -4,6 +4,10 @@ set -Eeuo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 readonly SCRIPT_DIR
 readonly REMOTE_HOST=${OICQ_LAB_HOST:-lab-aio}
+# Lab root on the remote host, relative to that account's HOME. One root per QQ
+# build under test: OICQ_LAB_ROOT=.local/share/oicq-lab-3235 drives the 3.2.35
+# instance, the default drives the 3.2.18 one.
+readonly REMOTE_ROOT=${OICQ_LAB_ROOT:-.local/share/oicq-lab}
 
 die() {
     printf 'Error: %s\n' "$*" >&2
@@ -28,10 +32,17 @@ Usage: ./qq-lab.sh COMMAND [ARGS]
   type              Type ASCII text read from stdin
   eval              Evaluate JavaScript from stdin in the logged-in UI
 
-Set OICQ_LAB_HOST to use another SSH alias. The test session is stored under
-~/.local/share/oicq-lab on that host. The eval command requires a logged-in
+Set OICQ_LAB_HOST to use another SSH alias, OICQ_LAB_ROOT to drive another
+lab root on that host (one per QQ build). The test session is stored under
+~/<OICQ_LAB_ROOT> on that host. The eval command requires a logged-in
 main window; it is unavailable on the login screen.
 EOF
+}
+
+# Runs the stdin script on the remote host with the lab root in the
+# environment, so every command addresses the same instance.
+remote_script() {
+    ssh "${ssh_options[@]}" "$REMOTE_HOST" "OICQ_LAB_ROOT='$REMOTE_ROOT' bash -s"
 }
 
 main() {
@@ -46,6 +57,7 @@ main() {
         ;;
     esac
     [[ "$REMOTE_HOST" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.@:-]*$ ]] || die "invalid SSH host"
+    [[ "$REMOTE_ROOT" =~ ^[a-zA-Z0-9_.][a-zA-Z0-9_./-]*$ && "$REMOTE_ROOT" != *..* ]] || die "invalid lab root"
     command -v ssh >/dev/null 2>&1 || die "ssh is required"
     if ! config_error=$(ssh -G "$REMOTE_HOST" 2>&1 >/dev/null); then
         if [[ "$config_error" == *"Bad owner or permissions on /etc/ssh/"* && -r "$HOME/.ssh/config" ]]; then
@@ -59,50 +71,50 @@ main() {
     if [[ "$action" == sync ]]; then
         [[ $# == 0 ]] || die "sync takes no arguments"
         command -v rsync >/dev/null 2>&1 || die "rsync is required"
-        ssh "${ssh_options[@]}" "$REMOTE_HOST" '
+        remote_script <<'EOS'
             set -eu
             umask 077
-            base="$HOME/.local/share/oicq-lab"
+            base="$HOME/$OICQ_LAB_ROOT"
             [ ! -L "$base" ] || { printf "%s\n" "Refusing symlinked lab directory" >&2; exit 1; }
             mkdir -p "$base/source" "$base/bin" "$base/home" "$base/run" "$base/logs" "$base/build"
-        '
+EOS
         printf -v ssh_transport '%q ' ssh "${ssh_options[@]}"
         (
             cd "$SCRIPT_DIR"
             rsync -a --relative --exclude=.git --exclude=node_modules --exclude=.env \
                 --exclude='.env.*' -e "$ssh_transport" -- \
                 CMakeLists.txt src runtime tests scripts plugins \
-                "$REMOTE_HOST:.local/share/oicq-lab/source/"
+                "$REMOTE_HOST:$REMOTE_ROOT/source/"
         )
-        ssh "${ssh_options[@]}" "$REMOTE_HOST" '
+        remote_script <<'EOS'
             set -eu
             umask 077
-            base="$HOME/.local/share/oicq-lab"
+            base="$HOME/$OICQ_LAB_ROOT"
             temporary=$(mktemp "$base/bin/.qqctl.XXXXXX")
-            trap '\''rm -f -- "$temporary"'\'' EXIT
+            trap 'rm -f -- "$temporary"' EXIT
             install -m 700 "$base/source/scripts/qq-lab-server.sh" "$temporary"
             mv -f -- "$temporary" "$base/bin/qqctl"
             "$base/bin/qqctl" prepare
-        '
+EOS
         return
     fi
 
     case "$action" in
     build | start | stop | restart | status | logs | shot | stream | vnc | eval | type)
         [[ $# == 0 ]] || die "$action takes no arguments"
-        remote_command="exec \"\$HOME/.local/share/oicq-lab/bin/qqctl\" $action"
+        remote_command="exec \"\$HOME/$REMOTE_ROOT/bin/qqctl\" $action"
         ;;
     move | click)
         [[ $# == 2 && "$1" =~ ^[0-9]+$ && "$2" =~ ^[0-9]+$ ]] || die "$action requires numeric X and Y coordinates"
-        remote_command="exec \"\$HOME/.local/share/oicq-lab/bin/qqctl\" $action $1 $2"
+        remote_command="exec \"\$HOME/$REMOTE_ROOT/bin/qqctl\" $action $1 $2"
         ;;
     key)
         [[ $# == 1 && "$1" =~ ^[a-zA-Z0-9_+]+$ ]] || die "key requires an X11 key name"
-        remote_command="exec \"\$HOME/.local/share/oicq-lab/bin/qqctl\" key $1"
+        remote_command="exec \"\$HOME/$REMOTE_ROOT/bin/qqctl\" key $1"
         ;;
     test)
         [[ $# == 1 && "$1" =~ ^[a-zA-Z0-9_]+$ ]] || die "test requires one CTest test name"
-        remote_command="exec \"\$HOME/.local/share/oicq-lab/bin/qqctl\" test $1"
+        remote_command="exec \"\$HOME/$REMOTE_ROOT/bin/qqctl\" test $1"
         ;;
     *) die "unknown command: $action" ;;
     esac

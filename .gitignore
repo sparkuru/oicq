@@ -25,7 +25,9 @@ logs/
 /archive/
 
 # Experiment harness and its artefacts stay local
-/experiments/
+/experiments/*
+!/experiments/onebot-interop/
+/experiments/onebot-interop/.venv/
 
 # Local reverse-engineering container (hako image + wrapper)
 hako
@@ -51,3 +53,13 @@ __pycache__/
 
 # Python tooling cache
 .ruff_cache/
+
+# OneBot front-end: dependencies and the live config (paths, token) stay local
+bot/node_modules/
+bot/config.json
+bot/.state.json
+bot/.state.*.json
+bot/.state*.json.*.tmp
+bot/.state*.json.lock
+bot/config.*.json
+!bot/config.example.json

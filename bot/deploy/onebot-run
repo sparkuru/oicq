@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# One launcher for every `oicq-onebot@<label>` instance: the label selects the
+# environment file the unit already read, so all this does is refuse a missing
+# one loudly instead of starting a front-end with no bridge to talk to.
+set -euo pipefail
+label=${1:?instance label missing}
+: "${OICQ_NODE:?OICQ_NODE missing — is ~/.config/oicq/${label}.env installed?}"
+: "${OICQ_BOT_DIR:?OICQ_BOT_DIR missing in ${label}.env}"
+: "${OICQ_ONEBOT_CONFIG:?OICQ_ONEBOT_CONFIG missing in ${label}.env}"
+exec "$OICQ_NODE" "$OICQ_BOT_DIR/src/index.js" "$OICQ_ONEBOT_CONFIG"

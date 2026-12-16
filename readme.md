@@ -113,3 +113,27 @@ Effect when deleted:
 `plugins/`, `data/` and `logs/` are created on every start even when no plugin uses them;
 
 the plugin-specific paths above only appear once the owning plugin runs (most of them only with `OICQ_KERNEL_HOOKS=1` or `kernel.hooks: true`).
+
+## Install & deliverables
+
+There is **no root `install.sh` / `release.sh`** (removed in `8781244`). Installing the
+resident bot is two steps, both of which live under `bot/`:
+
+1. Client: bring your own Linux QQ AppImage (3.2.18-37012 or 3.2.35-54395; both are
+   verified in `bot/README.md` and `archive/bot/compat.md`) and the injector built here.
+2. Front-end: `bot/deploy/install.sh --root <lab root> --client-home ~` — it runs
+   `npm ci`, writes `config.json`, `~/.config/oicq/env`, and installs the two user units
+   (`oicq-onebot`, `oicq-qq-lab`), then self-checks `/healthz`.
+
+Tracked deliverables:
+
+| Path | What |
+| --- | --- |
+| `runtime/` | embedded JS host, kernel bridge/RPC, bot store, identity, login policy |
+| `runtime/builtin/` | builtins: `bot-bridge`, `kernel-capture`, `no-update`, … |
+| `bot/` | OneBot 11 front-end (independent Node process), deploy units, README |
+| `scripts/` | `qq-upgrade-check.sh`, `qq-fault-inject.sh`, `qq-frame-shape.py`, `qq-check-listen.js`, `soak.sh`, `oicq-bridge-rpc.py` |
+| `tests/` | `ctest` targets, including `bot_bridge_test`, `login_policy_test` |
+
+`.gitignore` excludes exactly `bot/node_modules/`, `bot/config.json` and `bot/.state.json`
+for the front-end; `archive/` and `docs/` never enter the repository.

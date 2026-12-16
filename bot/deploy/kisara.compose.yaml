@@ -1,0 +1,33 @@
+services:
+  kisara:
+    image: ${KISARA_IMAGE:?set the installed image ID}
+    pull_policy: never
+    network_mode: host
+    user: "${BOT_UID:?set BOT_UID}:${BOT_GID:?set BOT_GID}"
+    entrypoint: ["python", "-m", "kisara"]
+    working_dir: /tmp
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    tmpfs: [/tmp]
+    env_file: [./bot.env]
+    environment:
+      PYTHONPATH: /app/src
+      PYTHONDONTWRITEBYTECODE: "1"
+      KISARA_ENGINE: onebot
+      SSL_CERT_FILE: /runtime/wss.crt
+      ONEBOT_WS_URL: "wss://127.0.0.1:${WSS_PORT:?set WSS_PORT}/onebot"
+      ONEBOT_STATE_DIR: /runtime/state
+      ONEBOT_NEWS_CACHE_DIR: /runtime/cache
+      ONEBOT_TAROT_IMAGE_DIR: /app/tarot-cards
+      ONEBOT_GROUPS_ENABLED: "false"
+      ONEBOT_CHAT_ENABLED: "true"
+      ONEBOT_CHAT_TRIGGER_RATE: "0"
+      ONEBOT_NEWS_PUSH_ENABLED: "false"
+      ONEBOT_EXPORT_VIDEO_ENABLED: "false"
+    volumes:
+      - ./state:/runtime/state
+      - ./cache:/runtime/cache
+      - ./wss.crt:/runtime/wss.crt:ro
+      - ${TAROT_DIR:?set TAROT_DIR}:/app/tarot-cards:ro

@@ -1,0 +1,46 @@
+name: oicq-bot
+services:
+  oicq:
+    image: oicq-qq:local
+    pull_policy: never
+    build:
+      context: ./qq-docker
+      args:
+        BASE: ${OICQ_BASE:-python:3.11-slim-trixie}
+        APT_MIRROR: ${APT_MIRROR:-https://deb.debian.org}
+    user: "${BOT_UID:-1000}:${BOT_GID:-1000}"
+    init: true
+    hostname: oicq-qq
+    restart: "${OICQ_RESTART:-no}"
+    stop_grace_period: 25s
+    shm_size: 512m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=512m
+    networks:
+      egress: {}
+      onebot:
+        aliases: [oicq]
+    volumes:
+      - ${OICQ_DATA:?set OICQ_DATA}/machine-id:/etc/machine-id:ro
+      - ${OICQ_DATA:?set OICQ_DATA}/machine-id:/var/lib/dbus/machine-id:ro
+      - ${OICQ_DATA:?set OICQ_DATA}/client:/opt/qq:ro
+      - ${OICQ_DATA:?set OICQ_DATA}/instance:/data
+      - ../../build:/opt/native:ro
+      - ../src:/opt/bot/src:ro
+      - ../package.json:/opt/bot/package.json:ro
+      - ../node_modules:/opt/bot/node_modules:ro
+      - ${TAROT_DIR:?set TAROT_DIR}:/app/tarot-cards:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://oicq:6700/healthz').then(async r=>{const h=await r.json();process.exit(h.ok&&h.login_state==='online'&&String(h.self_id)===process.argv[1]&&!h.hold?0:1)}).catch(()=>process.exit(1))", "${OICQ_ACCOUNT:?set OICQ_ACCOUNT}"]
+      interval: 30s
+      timeout: 8s
+      retries: 3
+      start_period: 60s
+networks:
+  egress: {}
+  onebot:
+    external: true
+    name: ${OICQ_NETWORK:?set OICQ_NETWORK}

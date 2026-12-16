@@ -1,0 +1,17 @@
+{
+  "name": "oicq-onebot",
+  "version": "0.2.0",
+  "private": true,
+  "description": "OneBot 11 front-end for the oicq.so QQ NT bridge (NDJSON over a unix socket)",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=18.17"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node test/run.js"
+  },
+  "dependencies": {
+    "ws": "8.23.1"
+  }
+}

@@ -3,7 +3,8 @@
 // Minimal bot-bridge client (T6.2 evidence tool).
 //
 //   node scripts/bot-bridge-probe.js --socket <path> --token-file <path> \
-//        [--wait 5000] [--send-chat <name> --send-text <text>] [--recent <peer>]
+//        [--wait 5000] [--send-chat <name> --send-text <text>] [--recent <peer>] \
+//        [--rpc <method> --params '<json>']
 //
 // Connects, authenticates, optionally replays from `--since`, prints every
 // event it sees for `--wait` ms, then issues the requested RPCs and exits.
@@ -106,6 +107,17 @@ async function run() {
     }
     if (args.recent) {
       report.recent = await rpc('msg.recent', { peer: args.recent, count: 3 });
+    }
+    if (args.rpc) {
+      let params = {};
+      if (args.params) {
+        try {
+          params = JSON.parse(args.params);
+        } catch (error) {
+          report.rpcError = `bad --params json: ${error.message}`;
+        }
+      }
+      report.rpc = await rpc(args.rpc, params);
     }
     report.state = await rpc('state', {});
     console.log(JSON.stringify(report, null, 1));

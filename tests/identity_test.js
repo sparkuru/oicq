@@ -51,9 +51,9 @@ const recent = {
         peerUid: 'u_PEER_B', peerUin: '10002', peerName: '好友乙',
       },
       {
-        id: '199368794', contactId: '7716370140363583046', chatType: 2,
+        id: '30001', contactId: '7716370140363583046', chatType: 2,
         senderUid: 'u_MEMBER', senderUin: '10003',
-        peerUid: '199368794', peerUin: '199368794', peerName: '测试群',
+        peerUid: '30001', peerUin: '30001', peerName: '测试群',
         sendNickName: '群成员丙',
       },
     ],
@@ -78,7 +78,7 @@ check('recent contacts give uid, uin and name for friends and groups', () => {
   assert.strictEqual(byUin.peerUid, 'u_PEER_A');
   assert.strictEqual(byUin.displayName, '好友甲');
   assert.strictEqual(byUin.chatType, 1);
-  const group = dir.resolve({ groupId: '199368794' });
+  const group = dir.resolve({ groupId: '30001' });
   assert.strictEqual(group.ok, true);
   assert.strictEqual(group.chatType, 2);
   assert.strictEqual(group.displayName, '测试群');
@@ -146,10 +146,195 @@ check('snapshot/restore keeps both directions', () => {
   dir.observeGroupList([{ groupCode: '200003', groupName: '群三' }]);
   const clone = createIdentityDirectory();
   const { restored } = clone.restore(JSON.parse(JSON.stringify(dir.snapshot())));
-  // 3 people (A, B, the group's last speaker) + 2 groups (199368794, 200003)
+  // 3 people (A, B, the group's last speaker) + 2 groups (30001, 200003)
   assert.strictEqual(restored, 5);
   assert.strictEqual(clone.resolve({ uin: '10002' }).peerUid, 'u_PEER_B');
   assert.strictEqual(clone.resolve({ groupId: '200003' }).displayName, '群三');
+});
+
+// --- T3.3 wiring: the three real source shapes -----------------------------
+// Copied field-for-field from the capture, values replaced. Anything that is
+// not in these objects is not in the payload either, so a test that passes here
+// is a claim about the real frame.
+
+const nodeStoreProfiles = {
+  cmdName: 'onProfileSimpleChanged',
+  cmdType: 'emit',
+  payload: {
+    profiles: {
+      u_PEER_A: {
+        uid: 'u_PEER_A', uin: '10001', coreInfo: { uid: 'u_PEER_A', uin: '10001', nick: '好友甲', remark: '' }, baseInfo: { longNick: '' },
+      },
+      u_MEMBER: {
+        uid: 'u_MEMBER', uin: '10003', coreInfo: { uid: 'u_MEMBER', uin: '10003', nick: '群成员丙', remark: '' }, baseInfo: null,
+      },
+    },
+  },
+};
+
+const groupListEvent = {
+  cmdName: 'onGroupListUpdate',
+  cmdType: 'emit',
+  payload: {
+    updateType: 1,
+    groupList: [{
+      groupCode: '30001',
+      groupUin: '2189368794',
+      groupName: '测试群',
+      memberCount: 3,
+      maxMember: 500,
+      groupOwnerId: { memberUin: '0', memberUid: 'u_OWNER', memberQid: '' },
+    }],
+  },
+};
+
+const memberPageOne = {
+  info: {
+    sceneId: '30001_groupMemberList_MainWindow',
+    groupCode: '30001',
+    ids: [
+      { uid: 'u_OWNER', index: 0 },
+      { uid: 'u_MEMBER', index: 1 },
+      { uid: 'u_STRANGER', index: 2 },
+    ],
+    infos: {},
+    hasPrev: false,
+    hasNext: false,
+    hasRobot: false,
+  },
+};
+
+check('NodeStore profile event is keyed by uid and read through coreInfo', () => {
+  const dir = createIdentityDirectory();
+  const seen = dir.observeProfile(nodeStoreProfiles.payload, 'profile');
+  assert.strictEqual(seen, 2);
+  const hit = dir.resolve({ uin: '10003' });
+  assert.strictEqual(hit.ok, true);
+  assert.strictEqual(hit.peerUid, 'u_MEMBER');
+  assert.strictEqual(hit.displayName, '群成员丙');
+});
+
+check('group list event carries groupCode, groupUin and memberCount', () => {
+  const dir = createIdentityDirectory();
+  assert.strictEqual(dir.observeGroupList(groupListEvent.payload, 'group-list'), 1);
+  const group = dir.resolve({ groupId: '30001' });
+  assert.strictEqual(group.ok, true);
+  assert.strictEqual(group.displayName, '测试群');
+  const listed = dir.groupIds();
+  assert.strictEqual(listed.length, 1);
+  assert.strictEqual(listed[0].uin, '2189368794');
+  assert.strictEqual(listed[0].memberCount, 3);
+});
+
+check('group owner and capacity survive restore and follow new group observations', () => {
+  const dir = createIdentityDirectory();
+  dir.observeGroupList(groupListEvent.payload);
+  dir.observeMemberList(memberPageOne);
+  const restored = createIdentityDirectory();
+  restored.restore(JSON.parse(JSON.stringify(dir.snapshot())));
+  assert.strictEqual(restored.groupIds()[0].maxMember, 500);
+  assert.strictEqual(restored.groupMembers('30001').members[0].role, 'owner');
+  restored.observeGroupList({ groupList: [{ groupCode: '30001', memberCount: 4,
+    maxMember: 1000, groupOwnerId: { memberUid: 'u_MEMBER' } }] });
+  const result = restored.groupMembers('30001');
+  assert.strictEqual(result.expected, 4);
+  assert.strictEqual(restored.groupIds()[0].maxMember, 1000);
+  assert.strictEqual(result.members[0].role, undefined);
+  assert.strictEqual(result.members[1].role, 'owner');
+});
+
+check('member pages build membership, and coverage waits for profiles', () => {
+  const dir = createIdentityDirectory();
+  dir.observeGroupList(groupListEvent.payload, 'group-list');
+  assert.strictEqual(dir.observeMemberList(memberPageOne, 'member-list'), 3);
+  assert.deepStrictEqual(dir.memberUids('30001'), ['u_OWNER', 'u_MEMBER', 'u_STRANGER']);
+  const before = dir.groupMembers('30001');
+  assert.strictEqual(before.complete, true, 'hasNext:false marks the scene complete');
+  assert.strictEqual(before.members.length, 3);
+  assert.strictEqual(before.members[0].uin, null, 'membership alone has no uin');
+  // The third member was never seen by any profile source: it is queued.
+  assert.ok(dir.pendingUids().includes('u_STRANGER'));
+
+  dir.observeProfile(nodeStoreProfiles.payload, 'profile');
+  const after = dir.groupMembers('30001');
+  assert.strictEqual(after.members[1].uin, '10003');
+  assert.strictEqual(after.members[1].displayName, '群成员丙');
+  const coverage = dir.coverage('30001');
+  assert.strictEqual(coverage.total, 3);
+  assert.strictEqual(coverage.withUin, 1);
+  assert.ok(Math.abs(coverage.uinRatio - 1 / 3) < 1e-9);
+});
+
+check('member info event fills uin and card name inline', () => {
+  const dir = createIdentityDirectory();
+  dir.observeMemberInfo({
+    groupCode: '30001',
+    dataSource: 0,
+    members: {
+      u_MEMBER: { uid: 'u_MEMBER', uin: '10003', cardName: '群名片丙', nick: '群成员丙' },
+    },
+  }, 'member-info');
+  const row = dir.groupMembers('30001').members[0];
+  assert.strictEqual(row.uin, '10003');
+  assert.strictEqual(row.cardName, '群名片丙');
+  assert.strictEqual(row.displayName, '群名片丙', 'the group card wins over the account nick');
+  // The account nickname is kept separately, not overwritten by the card.
+  assert.strictEqual(dir.lookup('u_MEMBER').displayName, '群成员丙');
+});
+
+check('self comes from GlobalDataApi and lands in the summary', () => {
+  const dir = createIdentityDirectory();
+  dir.setSelf({ account: '10000', uin: '10000', uid: 'u_SELF', nickName: '机器人' }, 'global-data');
+  assert.deepStrictEqual(dir.self(), { uid: 'u_SELF', uin: '10000', nickName: '机器人' });
+  assert.strictEqual(dir.summary().selfUid, 'u_SELF');
+  assert.strictEqual(dir.resolve({ uin: '10000' }).peerUid, 'u_SELF');
+});
+
+check('a friend and a group with the same name is chat-ambiguous, not a coin flip', () => {
+  const dir = createIdentityDirectory();
+  dir.observeGroupList([{ groupCode: '30001', groupName: '测试群乙' }], 'group-list');
+  dir.observePerson({ uid: 'u_SAME', uin: '10020', peerName: '测试群乙' }, 'recent');
+  const clash = dir.resolve({ name: '测试群乙' });
+  assert.strictEqual(clash.ok, false);
+  assert.strictEqual(clash.code, 'chat-ambiguous');
+  assert.deepStrictEqual(clash.candidates.map((c) => c.chatType).sort(), [1, 2]);
+});
+
+check('an unknown uin queues itself and clears when the profile lands', () => {
+  let clock = 5_000_000;
+  const dir = createIdentityDirectory({ ttlMs: 600_000, backfillAfterMs: 1_000, now: () => clock });
+  assert.strictEqual(dir.resolve({ uin: '10030' }).ok, false);
+  assert.deepStrictEqual(dir.pendingEntries().map((e) => [e.kind, e.value]), [['uin', '10030']]);
+  assert.deepStrictEqual(dir.backfillUids(10), [], 'a uin has no uid to ask for');
+  dir.observeProfile({ profiles: { u_NEW: { uid: 'u_NEW', uin: '10030', coreInfo: { nick: '新朋友' } } } }, 'profile');
+  assert.deepStrictEqual(dir.pendingEntries(), []);
+  assert.strictEqual(dir.resolve({ uin: '10030' }).displayName, '新朋友');
+});
+
+check('backfill hands out member uids once per interval', () => {
+  let clock = 9_000_000;
+  const dir = createIdentityDirectory({ ttlMs: 600_000, backfillAfterMs: 30_000, now: () => clock });
+  dir.observeMemberList(memberPageOne, 'member-list');
+  const first = dir.backfillUids(10);
+  assert.deepStrictEqual(first.sort(), ['u_MEMBER', 'u_OWNER', 'u_STRANGER']);
+  dir.markBackfill(first);
+  assert.deepStrictEqual(dir.backfillUids(10), [], 'just-asked uids are not asked again');
+  clock += 31_000;
+  assert.strictEqual(dir.backfillUids(10).length, 3);
+});
+
+check('snapshot/restore keeps membership and the self record', () => {
+  const dir = createIdentityDirectory();
+  dir.observeGroupList(groupListEvent.payload, 'group-list');
+  dir.observeMemberList(memberPageOne, 'member-list');
+  dir.observeProfile(nodeStoreProfiles.payload, 'profile');
+  dir.setSelf({ uid: 'u_SELF', uin: '10000', nickName: '机器人' }, 'global-data');
+  const clone = createIdentityDirectory();
+  const result = clone.restore(JSON.parse(JSON.stringify(dir.snapshot())));
+  assert.strictEqual(result.members, 3);
+  assert.strictEqual(clone.groupMembers('30001').members.length, 3);
+  assert.strictEqual(clone.self().uin, '10000');
+  assert.strictEqual(clone.resolve({ uin: '10003' }).peerUid, 'u_MEMBER');
 });
 
 (async () => {

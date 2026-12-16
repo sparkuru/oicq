@@ -84,14 +84,61 @@ const DEFAULT_CONFIG = {
     // P6/T2 send pacing. 0 disables the limit for that kind.
     rate: { privatePerSecond: 1, groupPerMinute: 20, burst: 3 },
     // Login policy: frames only in bot mode (no DOM injection).
-    login: { mode: 'frames' },
+    //
+    // Kick policy (task 1.2). Being kicked off by another device is not a
+    // network failure: logging straight back in kicks *that* device, which is
+    // a login tug-of-war. `stay` (the default) yields — the bot sits on the
+    // login page under a persisted hold until an operator resumes it.
+    //   stay     never log in automatically after a kick
+    //   relogin  log in once, `reloginDelaySec` after the kick; a second kick
+    //            inside `reloginWindowSec` of the first turns the hold
+    //            permanent
+    login: {
+      mode: 'frames',
+      kickPolicy: 'stay',
+      reloginDelaySec: 0,
+      reloginWindowSec: 600,
+      autoLoginOnStart: true,
+      // What a boot probe that could not read the kick flag means.
+      //
+      //   login  no evidence, so log in anyway (historical behaviour: the flag
+      //          is a fallback, frames are the primary source)
+      //   hold   no evidence, so do not log in: write a hold with
+      //          `reason=unknown-probe` and wait for an operator
+      //
+      // `hold` is for the one setup where a wrong auto-login is expensive: a
+      // second PC owns the account, so logging in here would kick it off.
+      deferPolicy: 'login',
+      // Budget for one `getLoginMiscData` round trip. The kernel answers in
+      // 1-2 ms on a healthy client; a stalled login service is not evidence of
+      // anything, so a timeout means "no flag evidence this run" (see 1 as a
+      // diagnosis knob in `archive/bot/kernel-api.md` §12.8).
+      probeTimeoutMs: 4000,
+      // Lab-only: let the bridge replay a recorded kick frame into the
+      // observer (`login.kickReplay`). Off by default and useless in the field;
+      // a headless lab has no second device to take the account over with.
+      replayKick: false,
+    },
     // Renderer used to forge frames: 'main' after login, 'login' before it.
     sender: 'main',
     // UI send channel (D11). `bounds` is the window box the UI path needs to
     // keep the composer laid out; bot mode has no test block, so it lives here.
     // `queueTimeoutMs` is how long a second sendText waits for the first one
     // before answering busy.
-    ui: { bounds: null, queueTimeoutMs: 5000, composerTimeoutMs: 15000 },
+    // `eval` is a lab switch: with it off (default) the bridge refuses `ui.eval`
+    // so a production bot cannot be used as a remote JS console.
+    // `chatLookupMs` bounds one "find the chat row and open it" search; a miss
+    // is remembered for `chatMissTtlMs` so a retrying consumer cannot spend the
+    // whole budget again on the same name. `queueMax` caps waiting senders.
+    ui: {
+      bounds: null,
+      queueTimeoutMs: 5000,
+      queueMax: 16,
+      composerTimeoutMs: 15000,
+      chatLookupMs: 8000,
+      chatMissTtlMs: 60000,
+      eval: false,
+    },
   },
 };
 
@@ -308,6 +355,16 @@ function normalize(userConfig) {
   config.bot.ui.composerTimeoutMs = numberIn(
     config.bot.ui.composerTimeoutMs, 15000, 100, 120000, warnings, 'bot.ui.composerTimeoutMs',
   );
+  config.bot.ui.queueMax = numberIn(
+    config.bot.ui.queueMax, 16, 1, 1024, warnings, 'bot.ui.queueMax',
+  );
+  config.bot.ui.chatLookupMs = numberIn(
+    config.bot.ui.chatLookupMs, 8000, 1000, 60000, warnings, 'bot.ui.chatLookupMs',
+  );
+  config.bot.ui.chatMissTtlMs = numberIn(
+    config.bot.ui.chatMissTtlMs, 60000, 0, 3600000, warnings, 'bot.ui.chatMissTtlMs',
+  );
+  config.bot.ui.eval = Boolean(config.bot.ui.eval);
 
   config.bot.login.mode = stringOr(config.bot.login.mode, 'frames', warnings, 'bot.login.mode');
   if (!['frames', 'dom'].includes(config.bot.login.mode)) {
@@ -317,6 +374,40 @@ function normalize(userConfig) {
   if (config.bot.login.mode !== 'frames') {
     warnings.push('bot.login.mode: bot mode only supports frames; using frames');
     config.bot.login.mode = 'frames';
+  }
+
+  config.bot.login.kickPolicy = stringOr(
+    config.bot.login.kickPolicy, 'stay', warnings, 'bot.login.kickPolicy',
+  );
+  if (!['stay', 'relogin'].includes(config.bot.login.kickPolicy)) {
+    warnings.push(`bot.login.kickPolicy: unknown ${JSON.stringify(config.bot.login.kickPolicy)}; using "stay"`);
+    config.bot.login.kickPolicy = 'stay';
+  }
+  config.bot.login.reloginDelaySec = numberIn(
+    config.bot.login.reloginDelaySec, 0, 0, 86400, warnings, 'bot.login.reloginDelaySec',
+  );
+  config.bot.login.reloginWindowSec = numberIn(
+    config.bot.login.reloginWindowSec, 600, 0, 604800, warnings, 'bot.login.reloginWindowSec',
+  );
+  config.bot.login.autoLoginOnStart = boolOr(
+    config.bot.login.autoLoginOnStart, true, warnings, 'bot.login.autoLoginOnStart',
+  );
+  config.bot.login.replayKick = boolOr(
+    config.bot.login.replayKick, false, warnings, 'bot.login.replayKick',
+  );
+  config.bot.login.probeTimeoutMs = numberIn(
+    config.bot.login.probeTimeoutMs, 4000, 1, 30000, warnings, 'bot.login.probeTimeoutMs',
+  );
+  // A failed boot probe is "no evidence", not "no kick". `login` keeps the old
+  // behaviour (log in, frames are the evidence source); `hold` refuses to log
+  // in, because the only reason to distrust a silent probe is a second PC that
+  // would be kicked off by a wrong quick login.
+  config.bot.login.deferPolicy = stringOr(
+    config.bot.login.deferPolicy, 'login', warnings, 'bot.login.deferPolicy',
+  );
+  if (!['login', 'hold'].includes(config.bot.login.deferPolicy)) {
+    warnings.push(`bot.login.deferPolicy: unknown ${JSON.stringify(config.bot.login.deferPolicy)}; using "login"`);
+    config.bot.login.deferPolicy = 'login';
   }
 
   const sender = config.bot.sender;

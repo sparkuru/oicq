@@ -230,48 +230,430 @@
     return () => botEventSinks.delete(fn);
   }
 
-  // Records hide inside whatever envelope the frame used; the same walker is
-  // used by the replay tool, so capture and runtime agree on what a message is.
-  function collectRecords(value, out) {
-    if (Array.isArray(value)) {
-      for (const item of value) collectRecords(item, out);
-      return;
-    }
-    if (!value || typeof value !== 'object') return;
-    if (Array.isArray(value.elements) && value.msgId !== undefined) out.push(value);
-    for (const item of Object.values(value)) collectRecords(item, out);
+  function botIngestPayload(payload, source) {
+    if (!botStore) return;
+    if (!payload || typeof payload !== 'object') return;
+    botIngestRecords(botStore.frameRecords(payload), source);
   }
 
-  function botIngestPayload(payload, source) {
-    if (!botStore && !botIdentity) return;
-    if (!payload || typeof payload !== 'object') return;
-    const records = [];
-    collectRecords(payload, records);
-    if (botIdentity && Array.isArray(payload.changedList)) {
-      botIdentity.observeRecent(payload, source);
+  function botIngestRecords(records, source) {
+    if (!botStore || !Array.isArray(records) || records.length === 0) return;
+    // A recall can arrive two ways: as an update of a record we already hold
+    // (same msgId, msgType 5) or as a record we have never seen (another
+    // message id for the same event). Both must produce a notice, so the raw
+    // records are checked as well as the store's `updated` list.
+    const recalled = new Set();
+    for (const record of records) {
+      if (record && Number(record.msgType) === 5 && record.msgId) recalled.add(String(record.msgId));
     }
-    if (botIdentity && Array.isArray(payload.changedRecentContactLists)) {
-      botIdentity.observeRecent(payload, source);
-    }
-    if (!botStore || records.length === 0) return;
     const result = botStore.ingest(records, source);
+    for (const msgId of result.updated || []) {
+      const message = botStore.get(msgId);
+      if (!message) continue;
+      // A recall is an update, not a new message: the OneBot layer turns this
+      // into notice.group_recall / notice.friend_recall.
+      botEmit({
+        kind: 'recall',
+        message: leanMessage(message),
+        peer: message.peerUid,
+        operator: message.elems.find(element => element.revoke)?.revoke.operatorUid || null,
+        source,
+      });
+    }
+    for (const msgId of recalled) {
+      // Only a record that is *new* in this batch produces its own notice.
+      // Updates are handled above, and a repeat of a recall we already stored
+      // arrives on several frames (push + our own read-back); emitting per
+      // frame is what duplicated the notice.
+      if (!result.added.includes(msgId)) continue;
+      const message = botStore.get(msgId);
+      if (!message) continue;
+      botEmit({
+        kind: 'recall',
+        message: leanMessage(message),
+        peer: message.peerUid,
+        operator: message.elems.find(element => element.revoke)?.revoke.operatorUid || null,
+        source,
+      });
+    }
     for (const msgId of result.added) {
       const message = botStore.get(msgId);
       // The socket gets a lean copy: `raw` stays in the store. A real msgList
       // item is several KB of nested nulls and would dominate the ring buffer
       // and the client's read budget.
-      if (message) botEmit({ kind: 'message', message: leanMessage(message), source });
+      if (message && Number(message.msgType) !== 5) botEmit({ kind: 'message', message: leanMessage(message), source });
     }
     if (result.aliases) log('debug', 'bot store aliases', result.aliases);
+  }
+
+  // A recall does not push a new message: the kernel rewrites the stored record
+  // (msgType 5) and only refreshes it when a window reads it back. With no UI
+  // open, that read-back never happens, so the recall path asks for it itself —
+  // real data from `getMsgsBySeqAndCount`, then through the normal ingest, which
+  // is what emits the OneBot notice.
+  async function refreshAfterRecall(peer, seq) {
+    if (!kernelRpc || !botStore) return { ok: false, code: 'unavailable' };
+    const chatType = Number(peer && peer.chatType) || 1;
+    const peerUid = String((peer && peer.peerUid) || '');
+    if (!peerUid || !seq) return { ok: false, code: 'bad-params' };
+    try {
+      const response = await kernelRpc.call(
+        'nodeIKernelMsgService/getMsgsBySeqAndCount',
+        [{
+          peer: { chatType, peerUid, guildId: '' },
+          msgSeq: String(seq),
+          cnt: 5,
+          isReverseOrder: true,
+          isIncludeSelf: true,
+        }],
+        { timeout: 5000 },
+      );
+      const list = (response && response.body && response.body.msgList) || [];
+      botIngestRecords(list, 'recall');
+      return { ok: true, records: list.length };
+    } catch (error) {
+      return { ok: false, code: 'call-failed', message: error && error.message };
+    }
   }
 
   function leanMessage(message) {
     const elems = (message.elems || []).map((element) => {
       const { raw, ...rest } = element;
+      if (rest.revoke && botIdentity) {
+        const { operatorUid, origMsgSenderUid } = rest.revoke;
+        rest.revoke = {
+          ...rest.revoke,
+          operatorUin: operatorUid ? botIdentity.lookup(operatorUid)?.uin || null : null,
+          origMsgSenderUin: origMsgSenderUid ? botIdentity.lookup(origMsgSenderUid)?.uin || null : null,
+        };
+      }
       return rest;
     });
     const { raw, ...rest } = message;
     return { ...rest, elems };
+  }
+
+  // Down-link event → identity observer. Two naming conventions arrive on the
+  // same wire: the kernel listener emits the full method path
+  // (`nodeIKernelProfileListener/onProfileSimpleChanged`) and the store shim
+  // emits the bare name (`onGroupListUpdate`). Normalising to the last segment
+  // is what makes one table cover both.
+  const BOT_IDENTITY_EVENTS = Object.freeze({
+    onFirstScreenRecentContactListChanged: 'recent',
+    onRecentContactListChangedVer2: 'recent',
+    onProfileSimpleChanged: 'profile',
+    onBuddyListChange: 'buddy',
+    onGroupListUpdate: 'group-list',
+    onMemberListChange: 'member-list',
+    onMemberInfoChange: 'member-info',
+    // `getUserDetailInfo` / `getUserSimpleInfo` answers land here, not on the
+    // reply: `{info:{uid, uin, simpleInfo:{coreInfo:{nick}}}}`.
+    onUserDetailInfoChanged: 'profile',
+  });
+  // Per-event counters: cheap, bounded, and the only way to tell "the source
+  // never fired" from "the source fired and was rejected".
+  const botIdentityCounts = new Map();
+  // Last `onMemberInfoChange` body, kept for diagnosis: it is the only place
+  // the kernel reports per-member state (mute, role) it will not return inline.
+  let botLastMemberInfo = null;
+  // `onGroupAllInfoChange` is where the kernel reports our own mute expiry
+  // (`shutUpMeTimestamp`) and our privilege (`cmdUinPrivilege`); kept for the
+  // same reason as lastMemberInfo.
+  let botLastGroupAll = null;
+  const botIdentityObserved = { recent: 0, profile: 0, buddy: 0, groupList: 0, memberList: 0, memberInfo: 0 };
+  let botIdentityFrames = 0;
+
+  function shortEventName(name) {
+    if (typeof name !== 'string') return '';
+    const cut = name.lastIndexOf('/');
+    return cut === -1 ? name : name.slice(cut + 1);
+  }
+
+  function botIdentityStats() {
+    const counts = {};
+    for (const [key, value] of botIdentityCounts) counts[key] = value;
+    return { frames: botIdentityFrames, observed: { ...botIdentityObserved }, counts };
+  }
+
+  // Scene the member pages are keyed by. The client builds it as
+  // `<groupCode>_<scene>`; we only ever use the MainWindow scene.
+  const MEMBER_SCENE = 'groupMemberList_MainWindow';
+  const memberFetches = new Map(); // groupId → promise
+  let backfillTimer = null;
+  let backfillBusy = false;
+
+  function memberSceneId(groupId) {
+    return `${groupId}_${MEMBER_SCENE}`;
+  }
+
+  // Full member list for one group.
+  //
+  // Verified shape (2026-12-07, 3.2.18): `getNextMemberList` takes
+  // `{sceneId, num}` where `num` is the **window size counted from index 0**,
+  // not a page size — there is no offset/cursor parameter (`getMemberList`,
+  // `getPrevMemberList`, `getMemberList({offset})` all answer fail+{}). So the
+  // way to get everyone is to ask for at least the member count:
+  //   num 500  → 500 ids, finish:false        (more exist)
+  //   num 1000 → 845 ids, finish:true         (whole group)
+  // The first call after `createMemberListScene` often returns `{ids:[],finish:true}`
+  // while the scene is still being filled; that is a warm-up, not an empty group.
+  const MEMBER_WINDOW_MAX = 3000;
+
+  async function fetchGroupMembers(groupId, options = {}) {
+    const id = String(groupId || '');
+    if (!id) return { ok: false, code: 'bad-group' };
+    if (!kernelRpc || !botIdentity) return { ok: false, code: 'unavailable' };
+    if (!options.refresh) {
+      const known = botIdentity.groupMembers(id);
+      if (known.complete && known.members.length > 0) {
+        return { ok: true, cached: true, ...known, ...botIdentity.coverage(id) };
+      }
+    }
+    const running = memberFetches.get(id);
+    if (running) return running;
+    const knownGroup = botIdentity.lookupGroup(id);
+    const expected = knownGroup && knownGroup.memberCount ? Number(knownGroup.memberCount) : 0;
+    const task = (async () => {
+      const sceneId = memberSceneId(id);
+      const pages = [];
+      const created = await kernelRpc
+        .call('nodeIKernelGroupService/createMemberListScene', [{ groupCode: id, scene: MEMBER_SCENE }], { timeout: 5000 })
+        .catch((error) => {
+          log('warn', 'member scene create:', error && error.message);
+          return null;
+        });
+      if (!created || created.promiseStatue !== 'full') {
+        return { ok: false, code: 'scene-failed', sceneId, promiseStatue: created && created.promiseStatue };
+      }
+      let wanted = options.pageSize
+        ? Math.max(30, Math.min(MEMBER_WINDOW_MAX, Number(options.pageSize)))
+        : Math.max(100, Math.min(MEMBER_WINDOW_MAX, (expected || 0) + 20));
+      let complete = false;
+      let calls = 0;
+      for (; calls < 5; calls += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        const response = await kernelRpc
+          .call('nodeIKernelGroupService/getNextMemberList', [{ sceneId, num: wanted }], { timeout: 8000 })
+          .catch((error) => {
+            log('warn', 'member window:', error && error.message);
+            return null;
+          });
+        const page = response && response.body && response.body.result;
+        const ids = page && Array.isArray(page.ids) ? page.ids : [];
+        pages.push({ num: wanted, n: ids.length, finish: page ? page.finish : null });
+        if (ids.length > 0) {
+          botIdentity.observeMemberList({
+            info: {
+              sceneId,
+              groupCode: id,
+              ids,
+              infos: page.infos || {},
+              hasNext: page.finish === false,
+            },
+          }, 'member-list');
+        }
+        if (page && page.finish !== false && ids.length > 0) {
+          complete = true;
+          break;
+        }
+        if (ids.length === 0) {
+          // Warm-up: the scene has not been populated yet.
+          // eslint-disable-next-line no-await-in-loop
+          await new Promise((resolve) => {
+            const timer = setTimeout(resolve, 400);
+            if (timer && typeof timer.unref === 'function') timer.unref();
+          });
+          continue;
+        }
+        if (wanted >= MEMBER_WINDOW_MAX) break;
+        wanted = Math.min(MEMBER_WINDOW_MAX, wanted * 2);
+      }
+      await kernelRpc
+        .call('nodeIKernelGroupService/destroyMemberListScene', [{ sceneId }], { timeout: 3000 })
+        .catch(() => {});
+      const coverage = botIdentity.coverage(id);
+      // `num` is a window, so a group larger than the window (or a caller that
+      // asked for a smaller one) yields a partial list. Saying so is the
+      // difference between a usable answer and a silent truncation.
+      const truncated = !complete || (expected > 0 && coverage.total < expected);
+      log('info', 'group members', id, `calls=${calls + 1}`, `complete=${complete}`,
+          `total=${coverage.total}`, `uin=${coverage.withUin}`, `expected=${expected}`,
+          `truncated=${truncated}`);
+      return {
+        ok: true,
+        cached: false,
+        calls: calls + 1,
+        complete,
+        truncated,
+        expected,
+        pages,
+        ...botIdentity.groupMembers(id),
+        ...coverage,
+      };
+    })().finally(() => memberFetches.delete(id));
+    memberFetches.set(id, task);
+    return task;
+  }
+
+  // Ask the kernel for profiles of members it has not described yet. The reply
+  // is only `{result}`; the uin and the nickname arrive as
+  // `onProfileSimpleChanged` and are picked up by botObserveFrame.
+  // Profile backfill.
+  //
+  // Verified against a cold stranger (no friend relation, no local cache):
+  //   getUserSimpleInfo({force,uids:[…]})  → reply {result}, no profile event
+  //   getCoreAndBaseInfo({callFrom,uids})  → reply {}, no profile event
+  //   getMemberInfo({forceUpdate,groupCode,uids}) → reply {result}, event empty
+  //   getUserDetailInfo({uid})             → reply {result}, `onUserDetailInfoChanged`
+  //                                          carries uin + coreInfo.nick
+  // So the only path that resolves an arbitrary uid is per-uid `getUserDetailInfo`.
+  // It is cheap and local; the loop keeps a small concurrency and a time budget
+  // so a 900-member group drains over a few ticks without stalling anything.
+  const PROFILE_FANOUT = 6;
+
+  async function backfillProfiles(limit = 30) {
+    if (backfillBusy || !kernelRpc || !botIdentity) return { ok: false, code: 'busy' };
+    const uids = botIdentity.backfillUids(limit);
+    if (uids.length === 0) return { ok: true, requested: 0 };
+    backfillBusy = true;
+    const started = Date.now();
+    const report = { requested: uids.length, called: 0, failed: 0, ms: 0 };
+    try {
+      botIdentity.markBackfill(uids);
+      let index = 0;
+      const worker = async () => {
+        while (index < uids.length) {
+          const uid = uids[index];
+          index += 1;
+          try {
+            // eslint-disable-next-line no-await-in-loop
+            const response = await kernelRpc.call(
+              'nodeIKernelProfileService/getUserDetailInfo',
+              [{ uid }],
+              { timeout: 5000 },
+            );
+            if (response && response.promiseStatue === 'full') report.called += 1;
+            else report.failed += 1;
+          } catch (error) {
+            report.failed += 1;
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(PROFILE_FANOUT, uids.length) }, worker));
+      report.ms = Date.now() - started;
+      const resolved = uids.filter((uid) => {
+        const entry = botIdentity.lookup(uid);
+        return entry && entry.uin;
+      }).length;
+      report.resolved = resolved;
+      log('debug', 'identity backfill', JSON.stringify(report));
+      return { ok: true, ...report };
+    } finally {
+      backfillBusy = false;
+    }
+  }
+
+  async function seedSelfFromLoginList() {
+    if (!kernelRpc || !botIdentity) return null;
+    const response = await kernelRpc
+      .call('nodeIKernelLoginService/getLoginList', [], { timeout: 5000 })
+      .catch(() => null);
+    const list = response && response.body && response.body.LocalLoginInfoList;
+    if (!Array.isArray(list)) return null;
+    const current = botIdentity.self();
+    if (!current) return null;
+    const hit = list.find((item) => item && (item.uid === current.uid || String(item.uin) === String(current.uin)));
+    if (!hit) return null;
+    botIdentity.setSelf({ uid: hit.uid, uin: hit.uin, nickName: hit.nickName }, 'login-list');
+    if (botStore) botStore.setSelfUid(hit.uid);
+    log('info', 'identity self resolved');
+    return hit;
+  }
+
+  function botObserveFrame(context) {
+    if (!botIdentity && !botStore) return;
+    const body = context && context.payload;
+    if (!body || typeof body !== 'object') return;
+    botIdentityFrames += 1;
+    const eventName = (context && context.eventName) || null;
+    const rawName = typeof body.cmdName === 'string' ? body.cmdName : eventName;
+    if (!rawName) return;
+    const cmd = shortEventName(rawName);
+    botIdentityCounts.set(cmd, (botIdentityCounts.get(cmd) || 0) + 1);
+    if (botIdentityCounts.size > 200) botIdentityCounts.delete(botIdentityCounts.keys().next().value);
+    const inner = body.payload !== undefined && (body.cmdName || body.cmdType) ? body.payload : body;
+    if (!botIdentity) return;
+
+    if (cmd === 'onLoginConnected') {
+      // The login window announces itself on every start, including the start
+      // that follows a kick. While a hold is on, that is not a login attempt
+      // of ours and must not demote the terminal `kicked` state.
+      if (!loginPolicy.holdActive()) setLoginState('logging-in', { via: 'frame' });
+      return;
+    }
+    if (cmd === 'onGroupAllInfoChange') {
+      const info = (inner && inner.groupAll) || inner;
+      botLastGroupAll = { at: Date.now(), body: info };
+      return;
+    }
+    if (cmd === 'GlobalDataApi') {
+      botIdentity.setSelf(body, 'global-data');
+      if (botStore && body.uid) botStore.setSelfUid(body.uid);
+      // The account object only exists once the session is up.
+      publishLoginTransition(
+        loginPolicy.onLoginSuccess({ uin: body.uin ? String(body.uin) : null, via: 'global-data' }),
+        { via: 'global-data' },
+      );
+      return;
+    }
+    if (cmd === 'onSelfStatusChanged') {
+      const info = (inner && inner.info) || inner;
+      botIdentity.setSelf(info, 'self-status');
+      if (botStore && info && info.uid) botStore.setSelfUid(info.uid);
+      return;
+    }
+    const source = BOT_IDENTITY_EVENTS[cmd];
+    if (!source) return;
+    try {
+      let seen = 0;
+      switch (source) {
+        case 'recent':
+          seen = botIdentity.observeRecent(inner, 'recent');
+          break;
+        case 'profile':
+          seen = botIdentity.observeProfile(inner, 'profile');
+          break;
+        case 'buddy':
+          seen = botIdentity.observeBuddyList(inner, 'buddy');
+          break;
+        case 'group-list':
+          seen = botIdentity.observeGroupList(inner, 'group-list');
+          break;
+        case 'member-list':
+          // The same page also arrives as an event; observing both is what
+          // makes a later rename or a silent page still land in the model.
+          seen = botIdentity.observeMemberList(inner, 'member-list');
+          break;
+        case 'member-info': {
+          const info = (inner && inner.info) || inner;
+          if (info && typeof info === 'object') {
+            botLastMemberInfo = { at: Date.now(), body: info };
+          }
+          seen = botIdentity.observeMemberInfo(inner, 'member-info');
+          break;
+        }
+        default:
+          break;
+      }
+      if (seen) {
+        const key = source === 'group-list' ? 'groupList'
+          : source === 'member-list' ? 'memberList'
+            : source === 'member-info' ? 'memberInfo' : source;
+        if (botIdentityObserved[key] !== undefined) botIdentityObserved[key] += seen;
+      }
+    } catch (error) {
+      log('warn', `identity ${source} failed:`, error && error.message);
+    }
   }
 
   async function startBotDataPlane() {
@@ -288,12 +670,24 @@
       });
       const loaded = await botStore.load();
       const known = await botIdentity.load();
+      // The self uid survives a restart with identity.json; hand it to the
+      // store before the first message so "did I send this" is answered.
+      const restoredSelf = botIdentity.self();
+      if (restoredSelf && restoredSelf.uid) botStore.setSelfUid(restoredSelf.uid);
       log('info', 'bot data plane', `store=${botStore.size}`, `identity=${botIdentity.summary().people}`,
-          `restored=${loaded.restored}/${known.restored}`);
+          `members=${botIdentity.summary().members}`,
+          `restored=${loaded.restored}/${known.restored}+${known.members}`);
       if (kernelBridge && typeof kernelBridge.onFrame === 'function') {
         kernelBridge.onFrame('send', (context) => {
           try {
-            botIngestPayload(context && context.payload, 'recv');
+            botObserveFrame(context);
+          } catch (error) {
+            log('warn', 'identity observe failed:', error && error.message);
+          }
+          try {
+            const payload = context && context.payload;
+            const name = shortEventName((payload && payload.cmdName) || (context && context.eventName));
+            botIngestPayload(payload, name === 'onAddSendMsg' ? name : 'recv');
           } catch (error) {
             log('warn', 'bot ingest failed:', error && error.message);
           }
@@ -307,6 +701,45 @@
         ]);
       }, 30_000);
       if (timer && typeof timer.unref === 'function') timer.unref();
+      // `getLoginList` is the local account book; the live session is what
+      // GlobalDataApi/onSelfStatusChanged report, but the book is where the
+      // nickname and uin for that uid are, so adopt them once at start.
+      seedSelfFromLoginList().catch(() => {});
+      // Headless start: drive the quick login instead of waiting for a click
+      // that will never come. The supervisor exits on its first tick when the
+      // session is already up.
+      //
+      // A hold outranks `autoLoginOnStart`: being restarted by systemd is not a
+      // reason to take the account back from the device that currently owns it
+      // (task 1.3).
+      if (config.mode === 'bot') {
+        installLoginObserver();
+        // Cross-restart kick check first: a hold from the check must stop the
+        // boot login below, so this cannot be fire-and-forget.
+        await bootKickCheck().catch((error) => log('warn', 'login kick boot check failed:', error && error.message));
+        if (loginPolicy.holdActive()) {
+          const hold = loginPolicy.summary().hold;
+          log('info', 'login hold active at boot',
+              `reason=${hold && hold.reason}`,
+              `since=${hold && hold.since}`,
+              `until=${hold && hold.until === null ? 'none' : hold && hold.until}`,
+              `permanent=${hold && hold.permanent}`);
+          if (hold && !hold.permanent && Number.isFinite(Number(hold.until))) armReloginTimer(hold.until);
+        } else if (config.bot.login.autoLoginOnStart) {
+          startLoginSupervisor('boot');
+        } else {
+          log('info', 'login auto login disabled', 'bot.login.autoLoginOnStart=false');
+        }
+        const watcher = setInterval(() => {
+          watchSession().catch(() => {});
+        }, 10000);
+        if (watcher && typeof watcher.unref === 'function') watcher.unref();
+      }
+      // Profile backfill: the queue is drained, never awaited by a caller.
+      backfillTimer = setInterval(() => {
+        backfillProfiles().catch(() => {});
+      }, 15_000);
+      if (backfillTimer && typeof backfillTimer.unref === 'function') backfillTimer.unref();
     } catch (error) {
       log('warn', 'bot data plane failed:', error && error.message);
     }
@@ -713,10 +1146,31 @@
           recentMessages: (peer, count) => (botStore ? botStore.recent(peer, count) : []),
           identity: () => (botIdentity ? botIdentity.summary() : null),
           resolvePeer: (query) => (botIdentity ? botIdentity.resolve(query) : { ok: false, code: 'unknown' }),
+          self: () => (botIdentity ? botIdentity.self() : null),
+          groups: () => (botIdentity ? botIdentity.groupIds() : []),
+          friends: () => (botIdentity ? botIdentity.friends() : []),
+          groupMembers: (groupId, options) => fetchGroupMembers(groupId, options),
+          groupCoverage: (groupId) => (botIdentity ? botIdentity.coverage(groupId) : null),
+          backfillProfiles: (limit) => backfillProfiles(limit),
+          pendingUids: () => (botIdentity ? botIdentity.pendingUids() : []),
+          identityStats: () => botIdentityStats(),
+          lastMemberInfo: () => botLastMemberInfo,
+          lastGroupAll: () => botLastGroupAll,
+          loginStatus: () => loginStatus(),
+          loginResume: (options) => loginResume(options || {}),
+          loginKickReplay: (body) => loginKickReplay(body),
+          loginQr: () => loginQr(),
+          loginQuick: (options) => loginQuick(options),
+          loginReconnect: (reason) => startLoginSupervisor(reason || 'manual'),
+          refreshAfterRecall: (peer, seq) => refreshAfterRecall(peer, seq),
+          uiEval: (code) => botUiEval(code),
           onEvent: (fn) => onBotEvent(fn),
           // D11 sends: same functions the runtime surface uses.
           sendText: (spec) => sendTextViaUi(spec),
           sendImage: (spec) => sendImageViaUi(spec),
+          imageProof: (file, sha256) => pngProof(file, 'sha256', sha256),
+          sentProof: (message) => sentImageProof(message),
+          sendRich: (spec) => sendMessageViaUi(spec),
         })
         : null,
       kernel: manifest.builtin
@@ -2047,115 +2501,6 @@
     }
   }
 
-  // Image path (T2.2). D11 does not allow a forged frame here either, so the
-  // image goes in the way a person does it: clipboard + paste + Return.
-  // The two failure stages are reported separately:
-  //   paste-not-landed  clipboard had the image, the composer stayed empty
-  //   send-not-triggered  the composer holds an image but Return produced no frame
-  // The second one is detected by the caller (no sendMsg within the window), so
-  // this function only reports what it can see locally.
-  async function sendImageViaUi(spec) {
-    const chat = String((spec && spec.chat) || '');
-    const imagePath = String((spec && spec.image) || '');
-    const kind = (spec && spec.kind) === 'group' ? 'group' : 'private';
-    const fail = (code, extra) => ({ ok: false, code, chat, len: 0, cost: 'ui-image', ...(extra || {}) });
-    if (!chat) return fail('chat-not-found', { detail: 'chat name required' });
-    if (!imagePath) return fail('empty-image');
-    const fsLocal = require('node:fs');
-    if (!fsLocal.existsSync(imagePath)) return fail('empty-image', { detail: 'file missing' });
-
-    const uiConfig = config.bot && config.bot.ui ? config.bot.ui : {};
-    const queueTimeoutMs = Number((spec && spec.queueTimeoutMs) || uiConfig.queueTimeoutMs) || 0;
-    return withUiSendLock(queueTimeoutMs, async () => {
-      const ticket = botRate.take(kind);
-      if (!ticket.ok) return fail('rate-limited', { waitMs: ticket.waitMs });
-      let refund = true;
-      try {
-        const contents = await mainUiContents();
-        if (!contents) return fail('no-window', { detail: 'no #/main window yet' });
-        try {
-          const win = electron.BrowserWindow.fromWebContents(contents);
-          if (win && !win.isDestroyed()) {
-            const bounds = (uiConfig.bounds || (config.test && config.test.windowBounds)) || null;
-            if (Array.isArray(bounds) && bounds.length >= 4) {
-              win.setBounds({ x: Number(bounds[0]), y: Number(bounds[1]), width: Number(bounds[2]), height: Number(bounds[3]) });
-            }
-            win.show();
-            win.focus();
-            win.moveTop();
-            try { win.setAlwaysOnTop(true); win.setAlwaysOnTop(false); } catch { /* no always-on-top */ }
-          }
-        } catch (error) {
-          log('debug', 'send-image window raise failed:', error && error.message);
-        }
-        const opened = await openChatByName(contents, chat);
-        if (!opened.ok) return fail(opened.code, { detail: opened.detail });
-        await new Promise((resolve) => setTimeout(resolve, 900));
-
-        let focused = null;
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-        try {
-          focused = await contents.executeJavaScript(`(() => {
-            const el = [...document.querySelectorAll('.ck-content, [contenteditable="true"]')]
-              .map((node) => ({ node, r: node.getBoundingClientRect() }))
-              .filter((item) => item.r.width > 100 && item.r.height > 10)[0];
-            if (!el) return { ok: false };
-            el.node.focus();
-            const range = document.createRange();
-            range.selectNodeContents(el.node);
-            range.collapse(false);
-            const selection = window.getSelection();
-            selection.removeAllRanges();
-            selection.addRange(range);
-            return { ok: true };
-          })()`);
-        } catch (error) {
-          log('debug', 'send-image focus failed:', error && error.message);
-        }
-        if (focused && focused.ok) break;
-        await nudgeWindow(contents);
-        await new Promise((resolve) => setTimeout(resolve, 600));
-        }
-        if (!focused || !focused.ok) return fail('composer-empty', { detail: 'editor-zero-size' });
-
-        try {
-          const image = electron.nativeImage.createFromPath(imagePath);
-          if (!image || image.isEmpty()) return fail('empty-image', { detail: 'nativeImage empty' });
-          electron.clipboard.writeImage(image);
-        } catch (error) {
-          return fail('empty-image', { detail: `clipboard: ${error && error.message}` });
-        }
-        contents.paste();
-        await new Promise((resolve) => setTimeout(resolve, 1200));
-        let pasted = null;
-        try {
-          pasted = await contents.executeJavaScript(`(() => {
-            const root = document.querySelector('.ck-content');
-            if (!root) return { ok: false };
-            const media = root.querySelectorAll('img, [class*="image"], [class*="file"], [class*="pic"]');
-            return {
-              ok: media.length > 0,
-              media: media.length,
-              len: String(root.innerText || '').length,
-            };
-          })()`);
-        } catch (error) {
-          log('debug', 'send-image composer probe failed:', error && error.message);
-        }
-        if (!pasted || !pasted.ok) return fail('composer-empty', { detail: 'paste-not-landed' });
-
-        contents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
-        contents.sendInputEvent({ type: 'char', keyCode: '\r' });
-        contents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
-        refund = false;
-        log('info', 'send-image', 'submitted', `media=${pasted.media}`, `chat=${chat}`);
-        return { ok: true, code: 'ok', chat, media: pasted.media, windowId: contents.id, cost: 'ui-image' };
-      } finally {
-        if (refund) botRate.refund(kind);
-      }
-    });
-  }
-
   // Test-only: drive sendTextViaUi from config.test.sendText
   // ({chat, text, kind?, count?, delayMs?, triggerFile?}). With a triggerFile
   // the knob stays armed and fires once per mtime change, which is how the
@@ -2249,6 +2594,23 @@
   // `chat` is a visible recent-contact name, because the UI opens chats by name.
   // Everything goes through api.bot.rate before the first keystroke.
 
+  // Lab-only: run JS in the main window. Gated by bot.ui.eval (default off);
+  // it exists so the @ picker and the reply menu can be inspected against the
+  // real DOM instead of guessed selectors. It is not an OneBot capability.
+  async function botUiEval(code) {
+    if (!(config.bot && config.bot.ui && config.bot.ui.eval)) {
+      return { ok: false, code: 'disabled', detail: 'bot.ui.eval is false' };
+    }
+    const contents = await mainUiContents(5000);
+    if (!contents) return { ok: false, code: 'no-window' };
+    try {
+      const value = await contents.executeJavaScript(String(code), true);
+      return { ok: true, value };
+    } catch (error) {
+      return { ok: false, code: 'threw', detail: error && error.message };
+    }
+  }
+
   async function mainUiContents(timeoutMs = 20000) {
     if (!electron || !electron.BrowserWindow) return null;
     const deadline = Date.now() + timeoutMs;
@@ -2282,8 +2644,12 @@
         const r = el.getBoundingClientRect();
         return r.width > 0 && r.height > 0;
       });
+      // A group preview can contain a friend's name. On clients with a
+      // dedicated title never let that preview select a conversation.
+      const titles = ${config.mode === 'bot'} && rows.some(el => el.querySelector('.main-info'));
       const hits = rows
-        .filter((el) => (el.textContent || '').includes(name))
+        .filter((el) => titles ? el.querySelector('.main-info')?.textContent.trim() === name
+          : (el.textContent || '').includes(name))
         .map((el) => ({ el, text: String(el.textContent || '').trim() }));
       // One chat can paint two rows (pinned + list). Identical text is the same
       // chat; different texts are different chats and must not be guessed.
@@ -2296,6 +2662,7 @@
         y: Math.round(r.top + r.height / 2),
         rows: rows.length,
         hits: hits.length,
+        titles,
       };
     })()`;
     let last = null;
@@ -2312,7 +2679,18 @@
         // The row listens for the mouse sequence; element.click() does nothing.
         contents.sendInputEvent({ type: 'mouseDown', x: found.x, y: found.y, button: 'left', clickCount: 1 });
         contents.sendInputEvent({ type: 'mouseUp', x: found.x, y: found.y, button: 'left', clickCount: 1 });
-        return { ok: true, x: found.x, y: found.y };
+        if (await waitChatOpen(contents, name, 2000, found.titles)) {
+          return { ok: true, x: found.x, y: found.y, via: 'input' };
+        }
+        // 3.2.35: the same coordinates open the chat through a real click but
+        // not through injected mouse events. Replay the row's DOM sequence and
+        // require the open state before returning success.
+        await dispatchDomClick(contents, found.x, found.y);
+        if (await waitChatOpen(contents, name, 3000, found.titles)) {
+          log('info', 'chat opened through dom click', name);
+          return { ok: true, x: found.x, y: found.y, via: 'dom' };
+        }
+        return { ok: false, code: 'chat-click-ineffective', detail: `x=${found.x} y=${found.y}` };
       }
       // Two rows carrying the same text is an operator mistake, not something to
       // resolve by guessing: the wrong chat would receive the message.
@@ -2328,6 +2706,114 @@
     };
   }
 
+  // Client-owned modals (the update prompt is the one that actually happens)
+  // sit above the chat pane and stop the composer from laying out — the send
+  // path then times out with `editor-zero-size` even though the window is on
+  // screen. Dismiss them by clicking their own button; never "立即更新".
+  async function dismissClientDialogs(contents) {
+    if (!contents || contents.isDestroyed()) return 0;
+    // The update prompt is its own BrowserWindow, not a node in the main
+    // window's DOM, so the click has to run in every live window.
+    let total = 0;
+    const windows = [];
+    try {
+      for (const win of electron.BrowserWindow.getAllWindows()) {
+        if (win && !win.isDestroyed() && win.webContents) windows.push(win.webContents);
+      }
+    } catch {
+      /* window list unavailable */
+    }
+    if (!windows.includes(contents)) windows.push(contents);
+    if (windows.length > 1) {
+      try {
+        const labels = electron.BrowserWindow.getAllWindows().map((win) => {
+          const wc = win && win.webContents ? win.webContents : null;
+          return `${win && win.getTitle ? win.getTitle() : '?'} ${wc && wc.getURL ? String(wc.getURL()).slice(-40) : ''}`;
+        });
+        log('debug', 'client windows', labels.join(' | '));
+      } catch {
+        /* window list unavailable */
+      }
+    }
+    for (const target of windows) {
+      if (target.isDestroyed()) continue;
+      // eslint-disable-next-line no-await-in-loop
+      total += await dismissIn(target);
+    }
+    return total;
+  }
+
+  async function dismissIn(contents) {
+    if (!contents || contents.isDestroyed()) return 0;
+    try {
+      return await contents.executeJavaScript(`(async () => {
+        // "Never update now" answers only. An update prompt that offers
+        // "立即重启更新" must be answered with the deferral button, and 3.2.35
+        // words it "下次启动更新" (3.2.18 used 下次再说).
+        const labels = /^(下次再说|稍后再说|以后再说|暂不更新|忽略此版本|关闭|知道了|下次启动更新|稍后更新|下次提醒|稍后提醒|暂不重启|稍后重启)$/;
+        // The 3.2.18 modal backdrop still intercepts clicks for several
+        // animation frames after the deferral handler runs. Only click the
+        // identified button once and wait for the backdrop to leave.
+        const update = document.querySelector('.update-dialog');
+        if (update) {
+          const later = [...update.querySelectorAll('button')].find(button =>
+            button.getClientRects().length && !button.disabled && labels.test(button.textContent.trim()));
+          if (!later) return 0;
+          const modal = update.closest('.q-dialog') || update;
+          later.click();
+          for (let n = 0; n < 30 && modal.isConnected && modal.getClientRects().length; n++) {
+            await new Promise(resolve => setTimeout(resolve, 50));
+          }
+          return 1;
+        }
+        const press = (el) => {
+          const box = el.getBoundingClientRect();
+          const x = Math.round(box.left + box.width / 2);
+          const y = Math.round(box.top + box.height / 2);
+          const target = document.elementFromPoint(x, y) || el;
+          const base = {
+            bubbles: true, cancelable: true, composed: true,
+            clientX: x, clientY: y, screenX: x, screenY: y,
+            button: 0, buttons: 1, pointerId: 1, pointerType: "mouse", isPrimary: true,
+          };
+          target.dispatchEvent(new PointerEvent("pointerdown", base));
+          target.dispatchEvent(new MouseEvent("mousedown", base));
+          target.dispatchEvent(new PointerEvent("pointerup", { ...base, buttons: 0 }));
+          target.dispatchEvent(new MouseEvent("mouseup", { ...base, buttons: 0 }));
+          target.dispatchEvent(new MouseEvent("click", { ...base, buttons: 0 }));
+        };
+        let clicked = 0;
+        for (const el of document.querySelectorAll('button, [role="button"], .btn, span, div')) {
+          const text = (el.textContent || '').trim();
+          if (!text || text.length > 8 || !labels.test(text)) continue;
+          const box = el.getBoundingClientRect();
+          if (box.width < 8 || box.height < 8) continue;
+          const style = getComputedStyle(el);
+          if (style.visibility === 'hidden' || style.display === 'none' || style.pointerEvents === 'none') continue;
+          press(el);
+          clicked += 1;
+          if (clicked >= 2) break;
+        }
+        if (!clicked) {
+          // A modal whose buttons are not in the vocabulary gets closed by its
+          // own close control, but only when it is an update notice: any other
+          // modal may be the operator's.
+          const modal = [...document.querySelectorAll('[class*="q-dialog-modal"], [role="dialog"]')]
+            .find((el) => /更新|升级|update/i.test(String(el.textContent || "")));
+          const close = modal ? modal.querySelector('[class*="close"], [aria-label*="close"], .q-icon') : null;
+          if (close) {
+            press(close);
+            clicked += 1;
+          }
+        }
+        return clicked;
+      })()`);
+    } catch (error) {
+      log('debug', 'dismiss dialogs failed:', error && error.message);
+      return 0;
+    }
+  }
+
   // Resize by a pixel and back: a real configure event forces Chromium to lay
   // the chat pane out even when the window was considered occluded.
   async function nudgeWindow(contents) {
@@ -2340,15 +2826,946 @@
     win.moveTop();
   }
 
-  async function submitComposer(contents, text, timeoutMs = 15000, onStall = null) {
+  // ------------------------------------------------------------------- login
+  // Login is driven from frames and from the login window's own DOM; nothing is
+  // injected into it (docs: the login window must not be modified).
+  //
+  //   offline     no session, no hold — an attempt may start
+  //   logging-in  a login attempt is in flight
+  //   online      main window session established
+  //   kicked      another device took the account; a persisted hold is on disk
+  //               and nothing logs in until a timer fires or login.resume
+  //   failed      the supervisor gave up (attempts exhausted / no accounts)
+  //
+  // The machine itself — hold file, relogin window, reason whitelist — lives in
+  // login-policy.js so it is unit-tested without Electron. This file only
+  // decides *when* to ask it something.
+  const {
+    createLoginPolicy, createKickBaseline, bootVerdict, parseKickFlag, maskUin,
+  } = require(path.join(__dirname, 'login-policy.js'));
+  const loginPolicy = createLoginPolicy({
+    enabled: config.mode === 'bot',
+    settings: config.bot.login,
+    file: path.join(paths.data, 'login-hold.json'),
+    fs,
+    log,
+  });
+  loginPolicy.load();
+  // The kick flag is compared against a *persisted* baseline, not an in-memory
+  // one: the case that matters is "the process was down (or had just restarted)
+  // while another device took the account over", and an in-memory baseline
+  // would be re-seeded from the already-changed flag and call it "nothing new".
+  const kickBaseline = createKickBaseline({
+    file: path.join(paths.data, 'login-kick-baseline.json'),
+    fs,
+    log,
+  });
+  let loginReloginTimer = null;
+  let loginObserverInstalled = false;
+  // Set when the boot probe could not read the flag: that run has no flag
+  // evidence at all, so only a real kick frame may produce a hold.
+  let loginKickProbeFailed = false;
+
+  function describeDetail(detail) {
+    if (!detail || typeof detail !== 'object') return '';
+    return Object.entries(detail)
+      .filter(([, value]) => value !== undefined && value !== null && value !== '')
+      // Same rule as the hold file: the account number is identifiable from
+      // four digits, and the full one never lands in a log line.
+      .map(([key, value]) => {
+        const shown = key === 'uin' ? maskUin(value) : value;
+        return `${key}=${typeof shown === 'object' ? JSON.stringify(shown) : shown}`;
+      })
+      .join(' ');
+  }
+
+  // One line per transition, always carrying a reason: the log is the only
+  // place an operator can reconstruct why the bot is (not) online.
+  function publishLoginTransition(result, fallbackDetail) {
+    if (!result || !result.changed) return false;
+    const detail = result.detail || fallbackDetail || null;
+    const extra = describeDetail(detail);
+    log('info', `login state ${result.state}${extra ? ` ${extra}` : ''}`);
+    botEmit({ kind: 'state', state: result.state, detail });
+    return true;
+  }
+
+  function setLoginState(next, detail) {
+    return publishLoginTransition(loginPolicy.setState(next, detail), detail);
+  }
+
+  function loginStatus() {
+    const summary = loginPolicy.summary();
+    return {
+      state: summary.state,
+      detail: summary.detail,
+      hold: summary.hold,
+      policy: {
+        kickPolicy: summary.policy,
+        reloginDelaySec: summary.windows.reloginDelaySec,
+        reloginWindowSec: summary.windows.reloginWindowSec,
+        autoLoginOnStart: summary.autoLoginOnStart,
+        // Visible so `login.state` (and /healthz) says which way an
+        // unreadable boot probe was resolved.
+        deferPolicy: summary.deferPolicy,
+      },
+    };
+  }
+
+  // A session is "up" when the main window exists and is on a #/main route.
+  // That is what the client itself uses: when the session drops it swaps back
+  // to the login window, which is the signal we can observe without polling the
+  // network stack.
+  async function mainSessionPresent() {
+    if (!electron || !electron.BrowserWindow) return false;
+    for (const window of electron.BrowserWindow.getAllWindows()) {
+      try {
+        if (window.isDestroyed()) continue;
+        const contents = window.webContents;
+        if (!contents || contents.isDestroyed()) continue;
+        const url = String((contents.getURL && contents.getURL()) || '');
+        if (!url.includes('renderer/index.html')) continue;
+        const hash = String(await contents.executeJavaScript('String(location.hash || "")'));
+        if (/^#\/main/.test(hash)) return true;
+      } catch {
+        /* window vanished */
+      }
+    }
+    return false;
+  }
+
+  async function watchSession() {
+    // A hold outranks observation: while the bot is yielding to another device
+    // it must not interpret the (deliberately) absent main window as a fault.
+    if (loginPolicy.state === 'kicked') return;
+    const present = await mainSessionPresent();
+    if (present) {
+      if (loginPolicy.state !== 'online') {
+        publishLoginTransition(loginPolicy.onLoginSuccess({ via: 'window' }), { via: 'window' });
+      }
+      return;
+    }
+    // No main window: either the first login has not happened yet (supervisor
+    // runs) or the session dropped. Which one it is decides whether we log back
+    // in (network) or yield (someone took the account over).
+    if (loginPolicy.state === 'online') {
+      const kick = await kickProbeFresh().catch(() => null);
+      if (kick) {
+        log('info', 'session lost with a new kick record; treating as a kick');
+        handleKick(kick, 'misc-data');
+        return;
+      }
+      const lost = loginPolicy.onSessionLost({ reason: 'main-window-gone' });
+      publishLoginTransition(lost.transition, { reason: 'main-window-gone' });
+      startLoginSupervisor('session-lost');
+    }
+  }
+
+  // ------------------------------------------------------------- kick inputs
+  // Two independent sources carry the same fact:
+  //
+  //   1. frame  nodeIKernelMsgListener/onKickedOffLine  {kickedInfo:{…}}
+  //             (down `ntApi-emit`, seen live right before the window drops)
+  //   2. misc   nodeIKernelLoginService/getLoginMiscData{key:"KICKED_OFF_SETTING_FLAG"}
+  //             → body.value is a JSON *string* "{\"type\":\"onKickedOffLine\",…}"
+  //             (what the login page reads to draw its kick dialog)
+  //
+  // The flag is sticky — a kick from months ago is still returned on a cold
+  // start — so (2) is only evidence when it *changed*. A network drop produces
+  // neither: it shows up as `onMSFStatusChange {status, disconnectReason}` with
+  // no kick record, which is why the two are distinguishable at all
+  // (kernel-api.md «登录态»).
+
+  // `waitMs` matters at boot: the data plane comes up before the login window
+  // exists, so a probe taken then always fails ("no renderer webContents") and
+  // the baseline never gets written. The boot check waits for a window instead
+  // of treating that as "the flag is unavailable".
+  async function readKickFlag(options = {}) {
+    if (!kernelRpc) return { ok: false, code: 'unavailable' };
+    const deadline = Date.now() + Math.max(0, Number(options.waitMs) || 0);
+    const budget = Math.max(1, Number(config.bot.login.probeTimeoutMs) || 4000);
+    for (;;) {
+      try {
+        const response = await kernelRpc.call(
+          'nodeIKernelLoginService/getLoginMiscData',
+          [{ key: 'KICKED_OFF_SETTING_FLAG' }, null],
+          { timeout: budget },
+        );
+        const body = (response && response.body) || {};
+        return { ok: true, raw: typeof body.value === 'string' ? body.value : '', info: parseKickFlag(body.value) };
+      } catch (error) {
+        // Three failures mean "the peer is not ready yet", and `waitMs` exists
+        // to absorb exactly them: no renderer at all, a renderer whose channel
+        // has no listener yet (the window exists before the dispatcher binds),
+        // and a delivered frame with no answer inside the budget. Measured on
+        // the lab: right after a restart the probe hits ENOLISTENER within
+        // 200 ms, i.e. before the login window's channel is wired — treating
+        // that as "the flag is unreadable" turns every restart into a defer.
+        const text = String((error && error.message) || '');
+        const transient = !error
+          || /no renderer webContents/.test(text)
+          || /no ipcMain listener/.test(text)
+          || (error && error.code === 'ETIMEDOUT');
+        if (!transient || Date.now() >= deadline) {
+          return { ok: false, code: (error && error.code) || 'threw', detail: text || null };
+        }
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+    }
+  }
+
+  // Re-read the flag and persist it as the new baseline. Called after every
+  // accounted kick and after login.resume, so the next boot compares against
+  // something we already acted on instead of re-deciding the same kick.
+  async function refreshKickBaseline(source, fallbackInfo) {
+    const flag = await readKickFlag().catch(() => null);
+    if (flag && flag.ok) {
+      kickBaseline.record(flag.raw || '', flag.info || fallbackInfo, source);
+      return kickBaseline.current;
+    }
+    // The flag is unreadable right now: remember the kick by instanceId so the
+    // next boot can still tell "the same kick" from "a new one".
+    if (fallbackInfo) {
+      kickBaseline.record(null, fallbackInfo, `${source}-no-flag`);
+      return kickBaseline.current;
+    }
+    return kickBaseline.current;
+  }
+
+  // Cross-restart check, run before any login attempt (task 1 of this round).
+  // Returns {action, ...}; `hold` is applied by the caller through handleKick.
+  async function bootKickCheck() {
+    const persisted = kickBaseline.load();
+    // Wait for the login window: without it there is no peer to bind the frame
+    // to and the probe would "fail" on every cold start.
+    const flag = await readKickFlag({ waitMs: 20000 }).catch(() => ({ ok: false, code: 'threw' }));
+    const verdict = bootVerdict(
+      persisted,
+      flag && flag.ok ? { raw: flag.raw, info: flag.info } : null,
+      Boolean(flag && flag.ok),
+      { deferPolicy: config.bot.login.deferPolicy },
+    );
+    loginKickProbeFailed = verdict.action === 'defer';
+    log('info', 'login kick boot check',
+        `action=${verdict.action}`,
+        `reason=${verdict.reason}`,
+        `baseline=${persisted ? (persisted.sha256 ? persisted.sha256.slice(0, 12) : `instance:${persisted.instanceId}`) : 'none'}`,
+        `current=${flag && flag.ok ? (flag.raw ? `len=${flag.raw.length}` : 'empty') : 'probe-failed'}`,
+        `probe=${flag && flag.ok ? 'ok' : `${(flag && flag.code) || 'failed'}${flag && flag.detail ? `:${String(flag.detail).slice(0, 80)}` : ''}`}`,
+        `deferPolicy=${verdict.deferPolicy || 'login'}`);
+    if (verdict.action === 'record' || verdict.action === 'cleared') {
+      await refreshKickBaseline(`boot-${verdict.reason}`, flag && flag.ok ? flag.info : null);
+    }
+    if (verdict.action === 'hold') {
+      if (verdict.reason === 'unknown-probe') {
+        // No evidence at all: `deferPolicy=hold` asked to yield rather than
+        // gamble on a quick login that might kick the device that owns the
+        // account right now.
+        handleProbeHold();
+      } else {
+        // A kick happened while we were not running: do not quick login, that
+        // would kick the device that currently owns the account.
+        handleKick(verdict.info || {}, 'misc-data', { reason: 'kicked-elsewhere' });
+      }
+    }
+    return verdict;
+  }
+
+  // Runtime check used when the session drops: only a *change* against the
+  // persisted baseline is a kick. With no baseline at all (first run, or the
+  // boot probe failed) the flag is never evidence — only frames are.
+  async function kickProbeFresh() {
+    if (loginKickProbeFailed) return null;
+    const flag = await readKickFlag();
+    if (!flag || !flag.ok) return null;
+    const persisted = kickBaseline.load();
+    const verdict = bootVerdict(persisted, { raw: flag.raw, info: flag.info }, true);
+    if (verdict.action === 'hold') {
+      await refreshKickBaseline('runtime-flag', flag.info);
+      return flag.info || null;
+    }
+    if (verdict.action === 'cleared' || verdict.action === 'record') {
+      await refreshKickBaseline(`runtime-${verdict.reason}`, flag.info);
+    }
+    return null;
+  }
+
+  function handleKick(info, source, options = {}) {
+    const decision = loginPolicy.onKick(info, {
+      source,
+      reason: options.reason || 'kicked',
+      uin: botIdentity && botIdentity.self() ? botIdentity.self().uin : null,
+    });
+    // The supervisor is what re-submits quickLoginWithUin; it has to be dead
+    // before the state line is written or an in-flight tick could still fire.
+    stopLoginSupervisor();
+    cancelReloginTimer();
+    publishLoginTransition(decision.transition, { reason: 'kicked', source });
+    const hold = decision.hold || {};
+    log('info', 'login kick',
+        `source=${source}`,
+        `policy=${decision.policy}`,
+        `reloginSafe=${decision.reloginSafe}`,
+        `permanent=${decision.permanent}`,
+        `repeatInWindow=${decision.repeatInWindow}`,
+        `until=${hold.until === undefined || hold.until === null ? 'none' : hold.until}`);
+    if (decision.armTimer) armReloginTimer(hold.until);
+    // Whatever produced this kick, the flag now describes it; remember it so a
+    // restart does not re-hold (or, worse, treat it as "nothing new").
+    refreshKickBaseline(`kick-${source}`, info).catch(() => {});
+    return decision;
+  }
+
+  // `deferPolicy=hold` applied: the boot probe told us nothing, so park under
+  // `reason=unknown-probe` instead of logging in. Nothing is refreshed in the
+  // baseline, because there is no new evidence to record — the flag is exactly
+  // as unreadable as it was before the check.
+  function handleProbeHold() {
+    const decision = loginPolicy.onProbeUnknown({
+      source: 'boot-probe',
+      uin: botIdentity && botIdentity.self() ? botIdentity.self().uin : null,
+    });
+    stopLoginSupervisor();
+    cancelReloginTimer();
+    publishLoginTransition(decision.transition, { reason: 'unknown-probe', source: 'boot-probe' });
+    const hold = decision.hold || {};
+    log('info', 'login probe hold',
+        `policy=${config.bot.login.deferPolicy}`,
+        `reason=${decision.reason}`,
+        `permanent=${hold.permanent === undefined ? 'n/a' : hold.permanent}`,
+        'detail=kick flag unreadable at boot; not logging in');
+    return decision;
+  }
+
+  // Lab hook: replay a *recorded* kick frame through the same parser the live
+  // path uses (archive/bot/kernel-api.md §登录态). A headless lab has no second
+  // device, so this is how the state machine is exercised end to end. Gated by
+  // bot.login.replayKick, off by default.
+  function loginKickReplay(body) {
+    if (!(config.bot && config.bot.login && config.bot.login.replayKick)) {
+      return { ok: false, code: 'disabled', detail: 'bot.login.replayKick is false' };
+    }
+    if (!body || typeof body !== 'object') return { ok: false, code: 'bad-payload' };
+    observeLoginFrame({ payload: body, eventName: body.cmdName ? null : 'ntApi-emit' });
+    return { ok: true, ...loginStatus() };
+  }
+
+  function installLoginObserver() {
+    if (loginObserverInstalled) return true;
+    if (!kernelBridge || typeof kernelBridge.onFrame !== 'function') return false;
+    loginObserverInstalled = true;
+    kernelBridge.onFrame('send', (context) => {
+      try {
+        observeLoginFrame(context);
+      } catch (error) {
+        log('warn', 'login observer:', error && error.message);
+      }
+    });
+    return true;
+  }
+
+  function observeLoginFrame(context) {
+    const body = context && context.payload;
+    if (!body || typeof body !== 'object') return;
+    const rawName = typeof body.cmdName === 'string' ? body.cmdName : (context.eventName || '');
+    if (shortEventName(rawName) !== 'onKickedOffLine') return;
+    const inner = body.payload !== undefined && body.cmdName ? body.payload : body;
+    const info = (inner && (inner.kickedInfo || inner.info)) || inner;
+    log('info', 'kick frame observed', shortEventName(rawName), JSON.stringify(info).slice(0, 200));
+    handleKick(info, 'frame');
+  }
+
+  // ---------------------------------------------------------- relogin timer
+  // `kickPolicy=relogin`: exactly one login, `reloginDelaySec` after the kick.
+  // A second kick inside `reloginWindowSec` is decided in the policy (permanent
+  // hold); here we only honour `until`.
+  function cancelReloginTimer() {
+    if (loginReloginTimer) clearTimeout(loginReloginTimer);
+    loginReloginTimer = null;
+  }
+
+  function armReloginTimer(until) {
+    cancelReloginTimer();
+    if (!Number.isFinite(Number(until))) return;
+    const delay = Math.max(0, Number(until) - Date.now());
+    loginReloginTimer = setTimeout(() => {
+      loginReloginTimer = null;
+      reloginOnce('relogin-timer').catch((error) => log('warn', 'relogin:', error && error.message));
+    }, delay);
+    if (loginReloginTimer && typeof loginReloginTimer.unref === 'function') loginReloginTimer.unref();
+    log('info', 'login relogin scheduled', `in=${Math.round(delay / 1000)}s`);
+  }
+
+  // One attempt, not a supervisor run: a scheduled relogin that fails has to
+  // leave a permanent hold behind, not a fresh retry loop.
+  async function reloginOnce(reason) {
+    const allowed = loginPolicy.allowLogin(reason);
+    if (!allowed.ok) {
+      log('info', 'login relogin skipped', allowed.code);
+      return { ok: false, code: allowed.code };
+    }
+    const result = await loginQuick({ reason }).catch((error) => ({ ok: false, code: 'threw', detail: error && error.message }));
+    if (result.ok) {
+      log('info', 'login relogin submitted', result.code || 'ok');
+      return result;
+    }
+    const failed = loginPolicy.onLoginFailed({ reason: 'relogin-failed', code: result.code });
+    publishLoginTransition(failed, { reason: 'relogin-failed', code: result.code });
+    log('info', 'login hold now permanent', `code=${result.code}`);
+    return result;
+  }
+
+  // The single manual exit (bridge RPC login.resume, local socket + token).
+  async function loginResume(options = {}) {
+    cancelReloginTimer();
+    stopLoginSupervisor();
+    const resumed = loginPolicy.resume({ reason: 'resume' });
+    publishLoginTransition(resumed.transition, { reason: 'resume' });
+    log('info', 'login resume', `cleared=${resumed.cleared || 'none'}`);
+    // Clear the client's own kick flag too: a stale flag would otherwise look
+    // like a fresh kick the next time a session drops.
+    try {
+      await kernelRpc.call(
+        'nodeIKernelLoginService/setLoginMiscData',
+        [{ key: 'KICKED_OFF_SETTING_FLAG', value: '' }, null],
+        { timeout: 4000 },
+      );
+    } catch (error) {
+      log('debug', 'kick flag clear failed:', error && error.message);
+    }
+    // Baseline = what the flag really reads now (empty when the clear landed,
+    // the old kick when it did not), so the next boot does not re-hold.
+    loginKickProbeFailed = false;
+    await refreshKickBaseline('resume', null);
+    const result = await loginQuick({ reason: 'resume' }).catch((error) => ({ ok: false, code: 'threw', detail: error && error.message }));
+    if (!result.ok) {
+      const failed = loginPolicy.onLoginFailed({ reason: 'resume-failed', code: result.code });
+      publishLoginTransition(failed, { reason: 'resume-failed', code: result.code });
+    }
+    return { ok: Boolean(result.ok), ...result };
+  }
+
+  async function loginWindowContents(timeoutMs = 15000) {
     const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const contents = kernelSender('login');
+      if (contents && !contents.isDestroyed()) {
+        const url = String(contents.getURL ? contents.getURL() : '');
+        if (url.includes('renderer/login.html')) return contents;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+    return null;
+  }
+
+  // The QR image is not in any frame (`getQRCodePicture` returns true only), so
+  // the only honest source is the login page itself. Each candidate is reported
+  // with its size so a failure says what was actually on screen.
+  async function loginQr() {
+    const contents = await loginWindowContents();
+    if (!contents) return { ok: false, code: 'no-login-window', state: loginPolicy.state };
+    let found = null;
+    try {
+      found = await contents.executeJavaScript(`(() => {
+        // The full-window background canvas is also visible on 3.2.18.
+        // Only consider the QR widget, and never return unrelated image URLs.
+        const nodes = document.querySelectorAll('.qr-code-img img, .qr-code-img canvas, .qr-code canvas, img[class*="qrcode" i], canvas[class*="qr" i]');
+        const candidates = [];
+        for (const el of nodes) {
+          const r = el.getBoundingClientRect();
+          if (r.width < 80 || r.height < 80 || Math.abs(r.width - r.height) > 2
+              || r.left < 0 || r.top < 0 || r.right > innerWidth || r.bottom > innerHeight) continue;
+          if (el.tagName === 'IMG' && (!el.complete || !el.naturalWidth)) continue;
+          candidates.push({ tag: el.tagName, x: Math.round(r.x), y: Math.round(r.y),
+            width: Math.round(r.width), height: Math.round(r.height) });
+        }
+        return candidates;
+      })()`);
+      if (found.length !== 1) return { ok: false, code: 'qr-not-found', candidates: found };
+      const { x, y, width, height } = found[0];
+      const qr = await contents.capturePage({ x, y, width, height });
+      if (qr.isEmpty()) return { ok: false, code: 'qr-empty' };
+      return { ok: true, source: 'widget', png: qr.toDataURL(), candidates: found };
+    } catch (error) {
+      return { ok: false, code: 'eval-failed', detail: error && error.message };
+    }
+  }
+
+  // Quick login through the kernel: no DOM click, no window focus. The account
+  // list comes from getLoginList (the account book), the login call from
+  // quickLoginWithUin; both were verified on the lab.
+  // Retry policy from the task: 5 s / 15 s / 60 s, at most five attempts, then
+  // report `failed` instead of retrying forever. Runs once the data plane is up
+  // and can be re-armed through `login.reconnect`.
+  const LOGIN_BACKOFF_MS = [5000, 15000, 60000, 60000, 60000];
+  let loginSupervisor = null;
+  let loginAttempts = 0;
+
+  function stopLoginSupervisor() {
+    if (loginSupervisor) clearTimeout(loginSupervisor.timer);
+    loginSupervisor = null;
+  }
+
+  function startLoginSupervisor(reason) {
+    if (loginSupervisor) return { ok: true, code: 'already-running' };
+    // The hold is checked here, not at the call sites: every path (boot,
+    // session-lost, login.reconnect) has to be filtered by the same rule, and
+    // a hold on disk outranks `autoLoginOnStart`.
+    const allowed = loginPolicy.allowLogin(reason || 'supervisor');
+    if (!allowed.ok) {
+      log('info', 'login supervisor refused', allowed.code,
+          allowed.hold ? `reason=${allowed.hold.reason} since=${allowed.hold.since} until=${allowed.hold.until}` : '');
+      if (allowed.code === 'scheduled') armReloginTimer(allowed.hold.until);
+      return { ok: false, code: allowed.code, hold: allowed.hold };
+    }
+    loginAttempts = 0;
+    const supervisor = { timer: null };
+    loginSupervisor = supervisor;
+    log('info', 'login supervisor start', reason || '');
     const startedAt = Date.now();
+    const step = async () => {
+      if (loginSupervisor !== supervisor) return;
+      if (loginPolicy.state === 'online') {
+        log('info', 'login supervisor: online, done');
+        stopLoginSupervisor();
+        return;
+      }
+      if (loginAttempts >= LOGIN_BACKOFF_MS.length) {
+        const failed = loginPolicy.onLoginFailed({ reason: 'attempts-exhausted', attempts: loginAttempts });
+        publishLoginTransition(failed, { reason: 'attempts-exhausted', attempts: loginAttempts });
+        stopLoginSupervisor();
+        return;
+      }
+      const result = await loginQuick({}).catch((error) => ({ ok: false, code: 'threw', detail: error && error.message }));
+      if (result.code === 'no-accounts') {
+        // The account book is not loaded yet; that is not a failed attempt.
+        if (Date.now() - startedAt > 90000) {
+          const failed = loginPolicy.onLoginFailed({ reason: 'no-accounts' });
+          publishLoginTransition(failed, { reason: 'no-accounts' });
+          stopLoginSupervisor();
+          return;
+        }
+        supervisor.timer = setTimeout(step, 3000);
+        if (supervisor.timer && typeof supervisor.timer.unref === 'function') supervisor.timer.unref();
+        return;
+      }
+      if (result.code !== 'already-online') loginAttempts += 1;
+      log('info', 'login attempt', loginAttempts, result.code || 'ok');
+      if (loginSupervisor !== supervisor) return;
+      if (result.code === 'already-online') {
+        stopLoginSupervisor();
+        return;
+      }
+      const delay = LOGIN_BACKOFF_MS[Math.max(0, loginAttempts - 1)];
+      supervisor.timer = setTimeout(step, result.ok ? 8000 : delay);
+      if (supervisor.timer && typeof supervisor.timer.unref === 'function') supervisor.timer.unref();
+    };
+    step();
+    return { ok: true, code: 'started' };
+  }
+
+  async function loginQuick(options = {}) {
+    if (!kernelRpc) return { ok: false, code: 'unavailable' };
+    if (loginPolicy.state === 'online') return { ok: true, code: 'already-online' };
+    // Last gate before a frame leaves: a hold (or a scheduled-but-not-due
+    // relogin) must never be overridden by a caller that forgot to ask.
+    const allowed = loginPolicy.allowLogin(options.reason || 'quick');
+    if (!allowed.ok) return { ok: false, code: allowed.code, hold: allowed.hold };
+    let list = null;
+    try {
+      const response = await kernelRpc.call('nodeIKernelLoginService/getLoginList', [], { timeout: 5000 });
+      list = (response && response.body && response.body.LocalLoginInfoList) || [];
+    } catch (error) {
+      return { ok: false, code: 'list-failed', detail: error && error.message };
+    }
+    if (!Array.isArray(list) || list.length === 0) return { ok: false, code: 'no-accounts' };
+    const wanted = options.uin ? String(options.uin) : null;
+    const candidates = list.filter((item) => item && (wanted ? String(item.uin) === wanted : true));
+    const account = candidates.find((item) => item.isQuickLogin)
+      || candidates.find((item) => item.loginType === 2)
+      || candidates[0];
+    if (!account || !account.uin) return { ok: false, code: 'no-quick-account' };
+    publishLoginTransition(loginPolicy.onLoginStart({ uin: String(account.uin), via: 'frames' }),
+        { uin: String(account.uin), via: 'frames' });
+    try {
+      const response = await kernelRpc.call(
+        'nodeIKernelLoginService/quickLoginWithUin',
+        [{ uin: String(account.uin) }],
+        { timeout: 15000 },
+      );
+      const body = (response && response.body) || {};
+      // `result` comes back as the string "0" on this build.
+      if (response && response.promiseStatue === 'full' && String(body.result) === '0') {
+        return { ok: true, code: 'submitted', uin: String(account.uin), body };
+      }
+      publishLoginTransition(loginPolicy.setState('offline', { code: 'quick-login-failed', via: 'frames' }),
+          { code: 'quick-login-failed' });
+      return { ok: false, code: 'quick-login-failed', body };
+    } catch (error) {
+      publishLoginTransition(loginPolicy.setState('offline', { code: 'quick-login-threw' }),
+          { code: 'quick-login-threw' });
+      return { ok: false, code: 'quick-login-threw', detail: error && error.message };
+    }
+  }
+
+  // ---------------------------------------------------------- composer input
+  // Everything below drives the real input pipeline: sendInputEvent for keys
+  // (trusted), insertText for bulk text. element.click() is not used anywhere
+  // here because the client ignores synthetic clicks on these widgets.
+
+  function pressKey(contents, key, char) {
+    contents.sendInputEvent({ type: 'keyDown', keyCode: key });
+    if (char) contents.sendInputEvent({ type: 'char', keyCode: char });
+    contents.sendInputEvent({ type: 'keyUp', keyCode: key });
+  }
+
+  // ------------------------------------------------- versioned composer access
+  //
+  // QQ 3.2.18 types into a CKEditor (`.ck-content`, mentions are `<msg-at>`).
+  // QQ 3.2.35 replaced it with ProseMirror (`.ProseMirror` on a bare
+  // `[contenteditable=true]`): `.ck-content` no longer exists, and
+  // `webContents.insertText` is dropped by its input handler while a DOM
+  // `insertText` command lands. Both builds accept the same contenteditable
+  // root for reading, so the probe uses it and only the *writing* path has to
+  // know the difference.
+  const EDITOR_SELECTOR = ".ck-content, [contenteditable='true']";
+  // A real mention, per version:
+  //   3.2.18  CKEditor        `<msg-at>` inside `.ck-content`
+  //   3.2.35  ProseMirror     `<span class="editor-el--inline-block editor-el__at"
+  //                            contenteditable=false>@   </span>`
+  // The 3.2.35 node carries no data-* attributes (identity lives in
+  // ProseMirror's own node attrs and only shows up in the sendMsg payload), so
+  // the DOM can only prove "a mention node exists"; correctness is still
+  // verified by reading the record back from the store (`at_verified`).
+  const AT_NODE_SELECTOR = ".ck-content msg-at, .editor-el__at";
+  // Same filter `focusComposer` uses: the first editor that is actually laid
+  // out. A hidden editor earlier in the DOM would otherwise take the text.
+  const EDITOR_ROOT_JS = `(() => {
+    const list = [...document.querySelectorAll(${JSON.stringify(EDITOR_SELECTOR)})].filter((el) => {
+      const r = el.getBoundingClientRect();
+      return r.width > 100 && r.height > 10;
+    });
+    return list[0] || null;
+  })()`;
+
+  // Composer content size, markup-agnostic: text length plus media and mention
+  // nodes, so an image-only or mention-only composer is not read as empty.
+  async function editorContentSize(contents, strict = false) {
+    try {
+      return Number(await contents.executeJavaScript(`(() => {
+        const el = ${EDITOR_ROOT_JS};
+        if (!el) return ${strict ? -1 : 0};
+        const text = String(el.innerText || el.textContent || "")
+          .replace(/[\\u200b\\u200c\\u200d\\ufeff]/g, "")
+          .replace(/\u00a0/g, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+        // An empty ProseMirror composer is not empty HTML: it keeps a
+        // placeholder widget and a <img class="ProseMirror-separator">, which a
+        // naive media count reads as an image (and then the composer never
+        // looks cleared).
+        const media = [...el.querySelectorAll('img, [class*="image"], [class*="file"], [class*="pic"]')]
+          .filter((node) => !node.closest('[class*="placeholder"], [class*="Separator"], [class*="separator"]'))
+          .filter((node) => !String(node.className || "").includes("ProseMirror-separator"))
+          .length;
+        const ats = el.querySelectorAll(${JSON.stringify(AT_NODE_SELECTOR)}).length;
+        return text.length + media + ats;
+      })()`));
+    } catch {
+      return strict ? -1 : 0;
+    }
+  }
+
+  // ------------------------------------------------------------ reply (引用)
+  // A reply needs two things the composer cannot be told by typing: which
+  // message is being quoted, and the client's own reply state. Both come from
+  // the message row, and the row is addressable after all:
+  //
+  //   `.ml-item` carries the *msgId itself* as its DOM id
+  //     <div class="ml-item" id="7719065167470281601">
+  //     <div class="message-content"><span element-id="7719065167470281602">
+  //
+  // (The element-id above is msgId+1, which is why "read the id from the text
+  // element" would be off by one. The row id is the exact value.) Hovering a row
+  // in 3.2.18 mounts no action bar — the only reply entry point is the
+  // right-click menu ("引用" = quote). It can be driven from the page: a
+  // pointerdown/mousedown/contextmenu sequence on `.msg-content-container`
+  // opens `q-context-menu`, and a pointer/mouse/click sequence on its item
+  // selects it. Verified on 3.2.18; the item is found by *text*, because the
+  // menu is built from an icon list whose order changes per message type.
+  //
+  // After selection the composer grows a quote chip:
+  //   .editor-el__reply > .editor-el__reply--name / .editor-el__reply--text
+  // plus `.editor-el__reply-delete` to drop it. That chip is the only local
+  // proof that the *client* accepted the quote; whether the message really
+  // carries it is decided by the store (`replyElement.replayMsgSeq`), checked
+  // by the caller.
+  const REPLY_CHIP = '.editor-el__reply';
+
+  async function enterReplyState(contents, msgId) {
+    const id = String(msgId || '');
+    if (!/^\d{6,}$/.test(id)) return { ok: false, code: 'bad-params', detail: `bad msgId ${id}` };
+    try {
+      const result = await contents.executeJavaScript(`(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const id = ${JSON.stringify(id)};
+        const bot = ${config.mode === 'bot'};
+        const chip = () => [...document.querySelectorAll(${JSON.stringify(REPLY_CHIP)})]
+          .find(node => !bot || node.getClientRects().length);
+        const chipText = () => {
+          const el = chip();
+          if (!el) return null;
+          return String(el.innerText || '').replace(/\\s+/g, ' ').trim();
+        };
+        // A stale quote would attach this message to the *previous* target, and
+        // nothing downstream could tell. Drop it first.
+        const existingDelete = document.querySelector('.editor-el__reply-delete');
+        if (existingDelete) {
+          const b = existingDelete.getBoundingClientRect();
+          const o = { bubbles: true, cancelable: true, view: window, button: 0, buttons: 1,
+            clientX: Math.round(b.x + b.width / 2), clientY: Math.round(b.y + b.height / 2) };
+          for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+            existingDelete.dispatchEvent(new (type.startsWith('pointer') ? PointerEvent : MouseEvent)(type, o));
+          }
+          await sleep(250);
+        }
+        if (bot && chip()) return { ok: false, code: 'reply-composer-mismatch' };
+        const row = document.querySelector('div.ml-item[id="' + id + '"]');
+        if (!row) {
+          // The virtual list keeps a window of rows; a message outside it is
+          // not addressable without scrolling, and guessing another row would
+          // quote the wrong one.
+          return { ok: false, code: 'msg-row-not-found', detail: 'msgId not in the visible list' };
+        }
+        row.scrollIntoView({ block: 'center' });
+        await sleep(250);
+        const target = row.querySelector('.msg-content-container') || row;
+        const box = target.getBoundingClientRect();
+        if (!(box.width && box.height)) {
+          return { ok: false, code: 'msg-row-not-visible', detail: 'row has no size' };
+        }
+        const at = { clientX: Math.round(box.x + box.width / 2), clientY: Math.round(box.y + box.height / 2) };
+        const ctx = { bubbles: true, cancelable: true, view: window, button: 2, buttons: 2, ...at };
+        for (const type of ['pointerdown', 'mousedown', 'contextmenu', 'pointerup', 'mouseup']) {
+          target.dispatchEvent(new (type.startsWith('pointer') ? PointerEvent : MouseEvent)(type, ctx));
+        }
+        let item = null;
+        for (let i = 0; i < 20 && !item; i += 1) {
+          await sleep(100);
+          item = [...document.querySelectorAll('.q-context-menu-item')]
+            .find((el) => /引用/.test(String(el.innerText || '')));
+        }
+        if (!item) {
+          return { ok: false, code: 'reply-menu-missing', detail: 'no 引用 item in the context menu' };
+        }
+        const ib = item.getBoundingClientRect();
+        const io = { bubbles: true, cancelable: true, view: window, button: 0, buttons: 1,
+          clientX: Math.round(ib.x + ib.width / 2), clientY: Math.round(ib.y + ib.height / 2) };
+        for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+          item.dispatchEvent(new (type.startsWith('pointer') ? PointerEvent : MouseEvent)(type, io));
+        }
+        for (let i = 0; i < 20 && !chip(); i += 1) await sleep(100);
+        if (!chip()) {
+          return { ok: false, code: 'reply-state-missing', detail: 'composer never showed the quote chip' };
+        }
+        return { ok: true, preview: chipText() };
+      })()`);
+      if (!result || !result.ok) {
+        return { ok: false, code: (result && result.code) || 'reply-failed', detail: result && result.detail };
+      }
+      log('info', 'reply state entered');
+      return result;
+    } catch (error) {
+      return { ok: false, code: 'reply-failed', detail: `threw: ${error && error.message}` };
+    }
+  }
+
+  // Inserts through the renderer's own editing command. This is the path
+  // ProseMirror accepts; CKEditor accepts it too, so it is the fallback only.
+  async function domInsertText(contents, value) {
+    try {
+      return Boolean(await contents.executeJavaScript(`(() => {
+        const el = ${EDITOR_ROOT_JS};
+        if (!el) return false;
+        el.focus();
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        range.collapse(false);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        return document.execCommand("insertText", false, ${JSON.stringify(value)});
+      })()`));
+    } catch {
+      return false;
+    }
+  }
+
+  // Selects everything in the composer and deletes it: the keyboard route
+  // (ctrl+a, Backspace) is sent as injected keys, and a build that ignores
+  // injected keys would leave the previous draft in place.
+  async function domClearComposer(contents) {
+    try {
+      return Boolean(await contents.executeJavaScript(`(() => {
+        const el = ${EDITOR_ROOT_JS};
+        if (!el) return false;
+        el.focus();
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        document.execCommand("delete");
+        return true;
+      })()`));
+    } catch {
+      return false;
+    }
+  }
+
+  async function waitComposerEmpty(contents, timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      // eslint-disable-next-line no-await-in-loop
+      if ((await editorContentSize(contents)) === 0) return true;
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    return false;
+  }
+
+  // Is the requested chat the one on screen? A session row click that the
+  // client ignored looks exactly like a click that worked, so the open state
+  // has to be read back before typing into whatever composer happens to be
+  // mounted.
+  async function chatOpenState(contents) {
+    try {
+      return await contents.executeJavaScript(`(() => {
+        const aio = document.querySelector(".aio");
+        const header = document.querySelector('.chat-header, .aio-header, [class*="chat-title"]');
+        const contact = [...document.querySelectorAll('.chat-header__contact-name')]
+          .find(el => el.getBoundingClientRect().width > 0);
+        return {
+          width: aio ? Math.round(aio.getBoundingClientRect().width) : 0,
+          header: header ? String(header.textContent || "").trim() : "",
+          contact: contact?.textContent.trim(),
+        };
+      })()`);
+    } catch {
+      return { width: 0, header: '' };
+    }
+  }
+
+  async function waitChatOpen(contents, name, timeoutMs, requireTitle = false) {
+    const deadline = Date.now() + Math.max(200, timeoutMs);
+    let last = null;
+    while (Date.now() < deadline) {
+      // eslint-disable-next-line no-await-in-loop
+      last = await chatOpenState(contents);
+      if (last && last.width > 0 && (requireTitle ? last.contact === name
+        : (!last.header || last.header.includes(name)))) return true;
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    log('debug', 'chat open probe', JSON.stringify(last), name);
+    return false;
+  }
+
+  // The DOM sequence a real click produces. QQ 3.2.35's session rows ignore
+  // injected mouse events but accept these (verified on both builds).
+  async function dispatchDomClick(contents, x, y) {
+    try {
+      return Boolean(await contents.executeJavaScript(`(() => {
+        const target = document.elementFromPoint(${Number(x)}, ${Number(y)});
+        if (!target) return false;
+        const base = {
+          bubbles: true, cancelable: true, composed: true,
+          clientX: ${Number(x)}, clientY: ${Number(y)},
+          screenX: ${Number(x)}, screenY: ${Number(y)},
+          button: 0, buttons: 1, pointerId: 1, pointerType: "mouse", isPrimary: true,
+        };
+        target.dispatchEvent(new PointerEvent("pointerdown", base));
+        target.dispatchEvent(new MouseEvent("mousedown", base));
+        target.dispatchEvent(new PointerEvent("pointerup", { ...base, buttons: 0 }));
+        target.dispatchEvent(new MouseEvent("mouseup", { ...base, buttons: 0 }));
+        target.dispatchEvent(new MouseEvent("click", { ...base, buttons: 0 }));
+        return true;
+      })()`));
+    } catch {
+      return false;
+    }
+  }
+
+  // Enter as the renderer's own keyboard event. QQ 3.2.35 commits the message
+  // from a keydown listener that the injected key event does not reach.
+  async function domPressEnter(contents) {
+    try {
+      return Boolean(await contents.executeJavaScript(`(() => {
+        const el = ${EDITOR_ROOT_JS};
+        if (!el) return false;
+        el.focus();
+        const base = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
+        el.dispatchEvent(new KeyboardEvent("keydown", base));
+        el.dispatchEvent(new KeyboardEvent("keypress", base));
+        el.dispatchEvent(new KeyboardEvent("keyup", base));
+        return true;
+      })()`));
+    } catch {
+      return false;
+    }
+  }
+
+  // The send button is the second way to commit a composed message; it exists
+  // on both builds and does not depend on a keystroke being trusted.
+  async function clickSendButton(contents) {
+    try {
+      return Boolean(await contents.executeJavaScript(`(() => {
+        const nodes = [...document.querySelectorAll('button, [class*="send"], [class*="btn"]')]
+          .filter((el) => {
+            const r = el.getBoundingClientRect();
+            const label = String(el.textContent || "").trim();
+            return r.width > 0 && r.height > 0 && (/^发送$/.test(label) || /send/i.test(String(el.className || "")));
+          });
+        if (!nodes.length) return false;
+        const el = nodes[nodes.length - 1];
+        const r = el.getBoundingClientRect();
+        const x = Math.round(r.left + r.width / 2);
+        const y = Math.round(r.top + r.height / 2);
+        const base = {
+          bubbles: true, cancelable: true, composed: true,
+          clientX: x, clientY: y, screenX: x, screenY: y,
+          button: 0, buttons: 1, pointerId: 1, pointerType: "mouse", isPrimary: true,
+        };
+        el.dispatchEvent(new PointerEvent("pointerdown", base));
+        el.dispatchEvent(new MouseEvent("mousedown", base));
+        el.dispatchEvent(new PointerEvent("pointerup", { ...base, buttons: 0 }));
+        el.dispatchEvent(new MouseEvent("mouseup", { ...base, buttons: 0 }));
+        el.dispatchEvent(new MouseEvent("click", { ...base, buttons: 0 }));
+        return true;
+      })()`));
+    } catch {
+      return false;
+    }
+  }
+
+  // Type one character at a time through the same path a keyboard uses. The @
+  // picker listens to key eventts, so insertText is not enough to open it.
+  async function typeChars(contents, value, gapMs = 35) {
+    for (const ch of String(value)) {
+      contents.sendInputEvent({ type: 'char', keyCode: ch });
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => setTimeout(resolve, gapMs));
+    }
+  }
+
+  // Focus the composer and leave the caret at the end. A window that is
+  // occluded by the client's own `#/blank` window stops laying the composer
+  // out; one nudge (resize + raise) is usually enough.
+  async function focusComposer(contents, timeoutMs = 15000, onStall = null, startedAt = Date.now()) {
+    const deadline = Date.now() + timeoutMs;
     let stalled = false;
     let prep = null;
     while (Date.now() < deadline) {
-      // A window that is occluded by the client's own `#/blank` window stops
-      // laying the composer out. One nudge (resize + raise) is usually enough;
-      // more than that just burns the timeout.
       if (!stalled && prep && !prep.ok && Date.now() - startedAt > 3000) {
         stalled = true;
         try {
@@ -2372,7 +3789,7 @@
           const selection = window.getSelection();
           selection.removeAllRanges();
           selection.addRange(range);
-          return { ok: true, via: String(el.className || '').slice(0, 40) };
+          return { ok: true, via: String(el.className || '').slice(0, 40), html: el.innerHTML.length };
         })()`);
       } catch (error) {
         log('debug', 'send-text composer probe failed:', error && error.message);
@@ -2383,24 +3800,412 @@
     if (!prep || !prep.ok) {
       return { ok: false, code: 'composer-empty', detail: (prep && prep.reason) || 'editor-missing' };
     }
-    contents.insertText(String(text));
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    let typed = 0;
-    try {
-      typed = Number(await contents.executeJavaScript(`(() => {
-        const el = document.querySelector('.ck-content');
-        return el ? String(el.innerText || el.value || '').length : 0;
-      })()`));
-    } catch {
-      typed = 0;
+    return prep;
+  }
+
+  // The composer is a shared resource: a previous attempt that failed mid-way
+  // can leave text behind, and that text would ride along with the next send.
+  async function clearComposer(contents) {
+    if ((await editorContentSize(contents)) === 0) return { cleared: false };
+    contents.sendInputEvent({ type: 'keyDown', keyCode: 'a', modifiers: ['control'] });
+    contents.sendInputEvent({ type: 'keyUp', keyCode: 'a', modifiers: ['control'] });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    pressKey(contents, 'Backspace');
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    if (!(await waitComposerEmpty(contents, 1500))) {
+      // A build that ignores injected keys keeps the previous draft; a leftover
+      // message would ride along with this one, so clear it in the renderer.
+      await domClearComposer(contents);
+      await new Promise((resolve) => setTimeout(resolve, 120));
     }
+    if (!(await waitComposerEmpty(contents, 1500))) {
+      log('warn', 'composer still holds content before send');
+      return { cleared: false };
+    }
+    log('debug', 'composer cleared before send');
+    return { cleared: true };
+  }
+
+  // Type "@", wait for the member picker, filter, select with Enter.
+  //
+  // The picker is the client's own widget: `.editor-at-panel` with rows of
+  // `.editor-at-panel__item`, the highlighted row carrying `.item-wrap.active`.
+  // Filtering is done with the QQ number because member display names can be
+  // blank in the DOM (group-card names that are only whitespace) while the
+  // number filter is exact. Selecting replaces the typed text with a mention
+  // node (`msg-at` on 3.2.18, `span.editor-el__at` on 3.2.35, see
+  // AT_NODE_SELECTOR) — that node is what makes it a real mention.
+  async function typeMention(contents, target) {
+    const uin = String((target && (target.uin || target.qq)) || '').replace(/^@/, '');
+    const name = String((target && (target.name || target.cardName)) || '');
+    const filter = /^\d{5,12}$/.test(uin) ? uin : name;
+    if (!filter) return { ok: false, code: 'at-unsupported', detail: 'no uin or name to filter by' };
+    const before = Number(await contents.executeJavaScript(
+      `document.querySelectorAll(${JSON.stringify(AT_NODE_SELECTOR)}).length`,
+    ));
+    contents.sendInputEvent({ type: 'char', keyCode: '@' });
+    // 2 s is the budget from the task; a picker that has not appeared by then
+    // is a failure, not a reason to fall back to plain text.
+    const panelDeadline = Date.now() + 2000;
+    let panel = null;
+    while (Date.now() < panelDeadline) {
+      // eslint-disable-next-line no-await-in-loop
+      panel = await contents.executeJavaScript(`(() => {
+        const panel = document.querySelector('.editor-at-panel');
+        if (!panel) return { ok: false };
+        const rows = [...panel.querySelectorAll('.editor-at-panel__item')]
+          .filter((el) => { const r = el.getBoundingClientRect(); return r.width > 20 && r.height > 10; });
+        return { ok: true, rows: rows.length };
+      })()`).catch(() => null);
+      if (panel && panel.ok && panel.rows > 0) break;
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    if (!panel || !panel.ok) return { ok: false, code: 'at-panel-missing' };
+
+    // eslint-disable-next-line no-await-in-loop
+    await typeChars(contents, filter, 30);
+    const matchDeadline = Date.now() + 2000;
+    let found = null;
+    while (Date.now() < matchDeadline) {
+      // eslint-disable-next-line no-await-in-loop
+      found = await contents.executeJavaScript(`(() => {
+        const panel = document.querySelector('.editor-at-panel');
+        if (!panel) return { ok: false, panel: false };
+        const rows = [...panel.querySelectorAll('.editor-at-panel__item')]
+          .filter((el) => { const r = el.getBoundingClientRect(); return r.width > 20 && r.height > 10; });
+        const active = rows.filter((el) => el.querySelector('.item-wrap.active')
+          || el.classList.contains('active')
+          || el.querySelector('.active'));
+        const chosen = active[0] || (rows.length === 1 ? rows[0] : null);
+        return { ok: true, panel: true, rows: rows.length, active: active.length, chosen: Boolean(chosen) };
+      })()`).catch(() => null);
+      if (found && found.ok && found.chosen) break;
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    if (!found || !found.ok || !found.panel) return { ok: false, code: 'at-panel-closed' };
+    if (found.rows === 0) return { ok: false, code: 'at-member-not-found' };
+    if (!found.chosen) return { ok: false, code: 'at-ambiguous', detail: `rows=${found.rows}` };
+
+    pressKey(contents, 'Return', '\r');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const state = await contents.executeJavaScript(`(() => {
+      const panel = document.querySelector('.editor-at-panel');
+      return {
+        panel: Boolean(panel),
+        ats: document.querySelectorAll(${JSON.stringify(AT_NODE_SELECTOR)}).length,
+      };
+    })()`).catch(() => null);
+    if (!state || state.panel) return { ok: false, code: 'at-select-failed', detail: 'panel still open' };
+    // `.editor-el__at` on 3.2.35, `msg-at` on 3.2.18 — both are "the typed text
+    // became a mention node".
+    if (state.ats <= before) return { ok: false, code: 'at-select-failed', detail: 'no mention node inserted' };
+    return { ok: true, added: state.ats - before };
+  }
+
+  // Hash decoded opaque PNGs only. Never use size, a thumbnail or a
+  // perceptual distance as a substitute for identical pixel data.
+  function pngProof(file, algorithm, digest) {
+    try {
+      if (!digest || !path.isAbsolute(file)) return null;
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.size < 33 || stat.size > 16 * 1024 * 1024) return null;
+      const bytes = fs.readFileSync(file);
+      const crypto = require('node:crypto');
+      if (crypto.createHash(algorithm).update(bytes).digest('hex') !== digest
+          || bytes.toString('hex', 0, 8) !== '89504e470d0a1a0a'
+          || bytes.toString('ascii', 12, 16) !== 'IHDR' || bytes[24] !== 8
+          || ![2, 6].includes(bytes[25]) || bytes.includes(Buffer.from('acTL'))) return null;
+      const w = bytes.readUInt32BE(16);
+      const h = bytes.readUInt32BE(20);
+      if (!w || !h || w * h > 4096 * 4096) return null;
+      const image = electron.nativeImage.createFromBuffer(bytes);
+      const size = image.getSize();
+      if (image.isEmpty() || size.width !== w || size.height !== h) return null;
+      const pixels = image.toBitmap();
+      if (pixels.length !== w * h * 4) return null;
+      for (let i = 3; i < pixels.length; i += 4) if (pixels[i] !== 255) return null;
+      return crypto.createHash('sha256').update('opaque-v1:' + w + 'x' + h + ':').update(pixels).digest('hex');
+    } catch { return null; }
+  }
+
+  function sentImageProof(message) {
+    try {
+      const self = botIdentity?.self();
+      if (!self?.uid || message.senderUid !== self.uid || !Number.isInteger(message.time)) return null;
+      const pictures = message.elems.filter(e => !e.hidden && e.type === 'image');
+      if (!pictures.length || pictures.length > 7) return null;
+      const base = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'QQ');
+      const profiles = fs.readdirSync(base).filter(name => /^nt_qq_[a-f0-9]{32}$/i.test(name));
+      if (profiles.length !== 1) return null;
+      const date = new Date(message.time * 1000);
+      const month = date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0');
+      const dir = path.join(base, profiles[0], 'nt_data', 'Pic', month, 'Ori');
+      if (fs.realpathSync(dir) !== dir) return null;
+      return pictures.map(e => {
+        if (!/^[a-f0-9]{32}$/i.test(e.md5)) return null;
+        const md5 = e.md5.toLowerCase();
+        return pngProof(path.join(dir, md5 + '.png'), 'md5', md5);
+      });
+    } catch { return null; }
+  }
+
+  // Paste an image into the composer (the UI path has no file dialog).
+  async function pasteImage(contents, imagePath) {
+    const fsLocal = require('node:fs');
+    if (!imagePath || !fsLocal.existsSync(imagePath)) {
+      return { ok: false, code: 'empty-image', detail: 'file missing' };
+    }
+    try {
+      const image = electron.nativeImage.createFromPath(imagePath);
+      if (!image || image.isEmpty()) return { ok: false, code: 'empty-image', detail: 'nativeImage empty' };
+      electron.clipboard.writeImage(image);
+    } catch (error) {
+      return { ok: false, code: 'empty-image', detail: `clipboard: ${error && error.message}` };
+    }
+    contents.paste();
+    const deadline = Date.now() + 4000;
+    let pasted = null;
+    while (Date.now() < deadline) {
+      // eslint-disable-next-line no-await-in-loop
+      pasted = await contents.executeJavaScript(`(() => {
+        // Same root the rest of the composer code uses: 3.2.18 has .ck-content,
+        // 3.2.35 has .ProseMirror, and probing .ck-content on 3.2.35 could
+        // never see a paste land (it reported paste-not-landed on success).
+        const el = ${EDITOR_ROOT_JS};
+        if (!el) return { ok: false, reason: 'no-editor' };
+        const media = [...el.querySelectorAll('img, [class*="image"], [class*="file"], [class*="pic"]')]
+          .filter((node) => !node.closest('[class*="placeholder"], [class*="Separator"], [class*="separator"]'))
+          .filter((node) => !String(node.className || "").includes("ProseMirror-separator"))
+          .length;
+        return { ok: media > 0, media };
+      })()`).catch(() => null);
+      if (pasted && pasted.ok) return pasted;
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+    return { ok: false, code: 'composer-empty', detail: 'paste-not-landed' };
+  }
+
+  function hasLineBreak(value) {
+    return /[\r\n\u2028\u2029]/.test(value || '');
+  }
+
+  // No keyboard events, clipboard or insertText with embedded returns.
+  // Whitelist only the CKEditor model we can read back losslessly.
+  async function multilineModel(contents, value, write, expectedImages = 0, append = false) {
+    try {
+      return await contents.executeJavaScript(`(() => {
+        const editor = ${EDITOR_ROOT_JS};
+        const model = editor?.ckeditorInstance?.model;
+        if (!model || !editor.contains(document.activeElement)) return false;
+        const root = model.document.getRoot();
+        const p = root.getChild(0);
+        if (root.childCount !== 1 || p?.name !== 'paragraph') return false;
+        const body = ${JSON.stringify(value)};
+        if (${write}) {
+          if (p.childCount || !model.schema.checkChild(p, 'softBreak')) return false;
+          model.change(w => {
+            body.split('\\n').forEach((line, i) => {
+              if (i) w.appendElement('softBreak', p);
+              if (line) w.appendText(line, p);
+            });
+            w.setSelection(p, 'end');
+          });
+        }
+        let actual = '';
+        let images = 0;
+        for (const node of p.getChildren()) {
+          if (images && node.name !== 'msg-img') return false;
+          if (node.name === 'softBreak') actual += '\\n';
+          else if (node.is('$text')) actual += node.data;
+          else if (${expectedImages} && node.name === 'msg-img') {
+            const view = editor.ckeditorInstance.editing;
+            const element = view.view.domConverter.mapViewToDom(view.mapper.toViewElement(node));
+            const img = element?.matches('img') ? element : element?.querySelector('img');
+            if (!img || !img.complete || !img.naturalWidth || !editor.contains(img)) return false;
+            // Remember model identity between pastes without changing CKEditor data.
+            const slot = Symbol.for('oicq.album.index');
+            if (${append} && images === ${expectedImages} - 1 && node[slot] === undefined) {
+              Object.defineProperty(node, slot, { value: images });
+            }
+            if (node[slot] !== images) return false;
+            images++;
+          } else return false;
+        }
+        return actual === body && images === Number(${expectedImages});
+      })()`);
+    } catch { return false; }
+  }
+
+  // 3.2.18 renders the quote with CSS, so innerText may be empty. Its model
+  // retains the full message ID. Ctrl+A would remove the quote as well.
+  async function replyMentionCount(contents, preview, expectedId, removeAuto = false) {
+    try {
+      return await contents.executeJavaScript(`(() => {
+        const editor = ${EDITOR_ROOT_JS};
+        const chips = [...document.querySelectorAll(${JSON.stringify(REPLY_CHIP)})]
+          .filter(node => node.getClientRects().length);
+        if (${!expectedId}) return editor && !chips.length ? 0 : null;
+        if (!editor || chips.length !== 1) return null;
+        const model = editor.ckeditorInstance?.model;
+        if (model) {
+          const root = model.document.getRoot();
+          const quote = root.getChild(0);
+          if (quote?.name !== 'msg-reply' ||
+              JSON.parse(quote.getAttribute('data')).reply.msgId !== ${JSON.stringify(expectedId)}) return null;
+          if (${removeAuto}) {
+            const p = root.getChild(1);
+            if (root.childCount !== 2 || p?.name !== 'paragraph' || p.getChild(0)?.name !== 'msg-at'
+                || p.childCount > 2 || (p.childCount === 2 && !/^\\s*$/.test(p.getChild(1).data))) return null;
+            model.change(w => {
+              w.remove(w.createRangeIn(p));
+              w.setSelection(p, 0);
+            });
+            return p.maxOffset === 0 ? 0 : null;
+          }
+        } else if (${removeAuto} || !${JSON.stringify(preview || '')} ||
+            String(chips[0].innerText || '').replace(/\\s+/g, ' ').trim() !== ${JSON.stringify(preview || '')}) return null;
+        return editor.querySelectorAll(${JSON.stringify(AT_NODE_SELECTOR)}).length;
+      })()`);
+    } catch {
+      return null;
+    }
+  }
+
+  // Compose one message: optional image, zero or more real mentions, then the
+  // body text, then Return. Everything goes out as a single message — the UI
+  // path has no "send segment" primitive, so splitting would silently change
+  // what the caller asked for.
+  async function submitPlan(contents, plan, timeoutMs = 15000, onStall = null) {
+    const startedAt = Date.now();
+    const prep = await focusComposer(contents, timeoutMs, onStall, startedAt);
+    if (!prep.ok) return prep;
+    await clearComposer(contents);
+    // Quote first, then type into the composer the client just re-rendered:
+    // selecting the menu item moves focus to the menu, so the editor has to be
+    // focused again before the first keystroke. The chip is deliberately
+    // entered *after* clearComposer — clearing the editor is what would drop it.
+    const mismatch = { ok: false, code: 'reply-composer-mismatch' };
+    if (plan.observeCommit && await editorContentSize(contents, true) !== 0) return mismatch;
+    let reply = null;
+    if (plan && plan.replyTo) {
+      reply = await enterReplyState(contents, plan.replyTo);
+      if (!reply.ok) return reply;
+      const refocus = await focusComposer(contents, timeoutMs, onStall, startedAt);
+      if (!refocus.ok) return refocus;
+      if (plan.group) {
+        const count = await replyMentionCount(contents, reply.preview, plan.replyTo);
+        if (count === 1) {
+          if (await replyMentionCount(contents, reply.preview, plan.replyTo, true) !== 0) return mismatch;
+          if (await replyMentionCount(contents, reply.preview, plan.replyTo) !== 0) return mismatch;
+        } else if (count !== 0) return mismatch;
+        if (await editorContentSize(contents, true) !== 0) return mismatch;
+      }
+    }
+
+    // `steps` keeps the caller's order: text run, mention, text run, image…
+    // The plain {text, ats, image} shape is the older contract and becomes
+    // image → mentions → text.
+    const steps = Array.isArray(plan && plan.steps) ? plan.steps : null;
+    const ordered = steps || [
+      ...(plan && plan.image ? [{ type: 'image', path: plan.image }] : []),
+      ...((Array.isArray(plan && plan.ats) ? plan.ats : []).map((target) => ({ type: 'at', ...target }))),
+      ...(plan && plan.text ? [{ type: 'text', text: String(plan.text) }] : []),
+    ];
+    let media = 0;
+    let ats = 0;
+    const checked = plan.multiline !== undefined;
+    if (checked && !plan.multiline && !await multilineModel(contents, '', false)) return mismatch;
+    for (const step of ordered) {
+      if (plan.multiline && step.type === 'text') {
+        if (!await multilineModel(contents, plan.multiline, true)) {
+          return { ok: false, code: 'multiline-unsupported' };
+        }
+        continue;
+      }
+      if (step.type === 'image') {
+        // eslint-disable-next-line no-await-in-loop
+        const pasted = await pasteImage(contents, step.path);
+        if (!pasted.ok) return pasted;
+        if (checked) {
+          media++;
+          const deadline = Date.now() + 3000;
+          while (!await multilineModel(contents, plan.multiline, false, media, true)) {
+            if (Date.now() >= deadline) return { ok: false, code: 'multiline-unsupported' };
+            await new Promise(resolve => setTimeout(resolve, 100));
+          }
+        } else media += pasted.media || 1;
+      } else if (step.type === 'at') {
+        // eslint-disable-next-line no-await-in-loop
+        const mention = await typeMention(contents, step);
+        if (!mention.ok) return mention;
+        ats += 1;
+      } else if (step.type === 'text') {
+        const value = String(step.text || '');
+        if (!value) continue;
+        const before = await editorContentSize(contents);
+        contents.insertText(value);
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        // eslint-disable-next-line no-await-in-loop
+        if ((await editorContentSize(contents)) <= before) {
+          // eslint-disable-next-line no-await-in-loop
+          const inserted = await domInsertText(contents, value);
+          log('info', 'composer insertText dropped; dom insert', inserted ? 'landed' : 'failed');
+          // eslint-disable-next-line no-await-in-loop
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+      }
+    }
+    const typed = await editorContentSize(contents);
     // "insertText did not land" is its own failure: the composer stayed empty,
-    // so nothing was submitted (T2.2 needs this distinction for paste).
+    // so nothing was submitted.
     if (!typed) return { ok: false, code: 'composer-empty', detail: 'insertText dropped' };
-    contents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
-    contents.sendInputEvent({ type: 'char', keyCode: '\r' });
-    contents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
-    return { ok: true, via: prep.via, len: typed };
+    // Mark the actual commit, after chat selection, paste, mentions and quoting.
+    const useDom = plan.observeCommit && await contents.executeJavaScript(
+      `Boolean((${EDITOR_ROOT_JS})?.classList.contains('ProseMirror'))`,
+    );
+    if (plan.observeCommit) {
+      const count = await replyMentionCount(contents, reply ? reply.preview : null, plan.replyTo);
+      if (count !== (reply ? ats : 0)) return mismatch;
+    }
+    if (checked && !await multilineModel(contents, plan.multiline, false, media)) {
+      return { ok: false, code: 'multiline-unsupported' };
+    }
+    if (plan.observeCommit) plan.observeCommit();
+    if (useDom) await domPressEnter(contents);
+    else pressKey(contents, 'Return', '\r');
+    let submit = useDom ? 'enter-dom' : 'enter';
+    // Once the bot has committed, never try a second submit gesture.
+    if (!plan.observeCommit && !(await waitComposerEmpty(contents, 2500))) {
+      // The injected key did not commit: replay it as a DOM keyboard event,
+      // which is what the ProseMirror build listens for.
+      await domPressEnter(contents);
+      submit = 'enter-dom';
+    }
+    if (!plan.observeCommit && !(await waitComposerEmpty(contents, 2500))) {
+      const clicked = await clickSendButton(contents);
+      submit = clicked ? 'button' : submit;
+    }
+    if (!(await waitComposerEmpty(contents, 2500))) {
+      return { ok: false, code: 'composer-empty', detail: 'submit dropped' };
+    }
+    return {
+      ok: true,
+      via: prep.via,
+      len: typed,
+      ats,
+      media,
+      submit,
+      reply: reply ? reply.preview || '' : null,
+    };
+  }
+
+  // Backwards-compatible entry point for text-only sends.
+  async function submitComposer(contents, text, timeoutMs = 15000, onStall = null) {
+    return submitPlan(contents, { text }, timeoutMs, onStall);
   }
 
   // One sendText at a time: the composer is a single shared resource, and two
@@ -2410,6 +4215,12 @@
   // time itself out.
   const uiSendQueue = [];
   let uiSendRunning = false;
+  // A chat name that just failed to resolve is not retried on the next call:
+  // the search costs the whole lookup budget, and a consumer that retries on
+  // failure (NoneBot2 does) would otherwise hold the send slot for minutes and
+  // starve every other chat. `chatLookupMs` bounds one search; a miss is
+  // remembered for `chatMissTtlMs`.
+  const chatMissUntil = new Map();
 
   function drainUiSend() {
     const next = uiSendQueue.shift();
@@ -2440,6 +4251,12 @@
           return value;
         });
     }
+    const queueMax = Number((config.bot && config.bot.ui && config.bot.ui.queueMax) || 16);
+    if (uiSendQueue.length >= queueMax) {
+      // Refusing immediately is the honest answer: the caller learns the slot
+      // is saturated instead of waiting five seconds to hear `busy`.
+      return Promise.resolve({ ok: false, code: 'busy', detail: `queue full (${queueMax})` });
+    }
     return new Promise((resolve) => {
       const entry = { task, resolve, timer: null };
       const timeoutMs = Number(waitMs) || 0;
@@ -2455,29 +4272,79 @@
     });
   }
 
-  // Public send for the bot surface. Returns a plain result; nothing throws for
-  // an expected failure (rate limit, no window, chat not visible).
-  async function sendTextViaUi(spec) {
+  // Public send for the bot surface. One message per call: optional image,
+  // optional mentions, body text. Returns a plain result; an expected failure
+  // is a code, not a throw.
+  //
+  //   at-unsupported       mentions were asked for but this chat cannot carry
+  //                        them (private chat) or the picker never appeared
+  //   at-ambiguous         the picker did not narrow to exactly one member
+  //   at-select-failed     Enter did not turn the filter text into a msg-at
+  //   mixed-* is not used: image + text are composed into one message
+  async function sendMessageViaUi(spec) {
     const chat = String((spec && spec.chat) || '');
     const text = String((spec && spec.text) || '');
-    const kind = (spec && spec.kind) === 'group' ? 'group' : 'private';
-    const fail = (code, extra) => ({ ok: false, code, chat, len: 0, cost: 'ui', ...(extra || {}) });
+    const steps = Array.isArray(spec && spec.steps) ? spec.steps : null;
+    const ats = steps
+      ? steps.filter((step) => step && step.type === 'at')
+      : (Array.isArray(spec && spec.ats) ? spec.ats : []);
+    const imagePath = steps
+      ? String((steps.find((step) => step && step.type === 'image') || {}).path || '')
+      : (spec && spec.image ? String(spec.image) : '');
+    // `kind` arrives both as a label and as the numeric chatType from the
+    // OneBot side; treat 2 the same as 'group' or the group rate limit and the
+    // @ capability check both silently use the private rules.
+    const kindValue = spec && spec.kind;
+    const kind = (kindValue === 'group' || Number(kindValue) === 2) ? 'group' : 'private';
+    const cost = imagePath ? 'ui-image' : 'ui';
+    const fail = (code, extra) => ({ ok: false, code, chat, len: 0, cost, ...(extra || {}) });
+    // On 3.2.18 insertText with a newline can submit the first line
+    // before the intended commit. Only a dedicated multiline RPC may opt in.
+    const multiline = config.mode === 'bot' && spec?.multiline === true
+      && (steps?.length === 1 || (steps?.length === 2 && steps[1]?.type === 'image' && steps[1].path))
+      && steps[0]?.type === 'text' && !spec.replyTo && !text && !spec.image
+      && typeof steps[0].text === 'string' && steps[0].text.includes('\n')
+      && !/[\r\u2028\u2029]/.test(steps[0].text) && steps[0].text.trim() === steps[0].text;
+    const imageCount = steps?.filter(s => s?.type === 'image').length || 0;
+    const prefix = steps?.[0]?.type === 'text' ? steps[0].text : '';
+    const album = config.mode === 'bot' && spec?.album === true && !spec.replyTo && !text && !spec.image
+      && imageCount >= 2 && imageCount <= 7 && steps.length === imageCount + Number(!!prefix)
+      && typeof prefix === 'string' && prefix.trim() === prefix && !/[\r\u2028\u2029]/.test(prefix)
+      && steps.slice(prefix ? 1 : 0).every(s => typeof s.path === 'string' && s.path);
+    if (config.mode === 'bot' && (spec?.album || imageCount > 1) && !album) return fail('multiline-unsupported');
+    if (config.mode === 'bot' && !album && !multiline && (hasLineBreak(text) || steps?.some(step => hasLineBreak(step?.text))
+      || ats.some(at => hasLineBreak(at?.name || at?.cardName)))) return fail('multiline-unsupported');
     if (!chat) return fail('chat-not-found', { detail: 'chat name required' });
-    if (!text) return fail('empty-text');
+    if (!text && ats.length === 0 && !imagePath && !(steps && steps.length)) return fail('empty-text');
+    // A mention in a private chat is not a QQ concept; saying so is better than
+    // typing "@name" and letting the caller believe it was a mention.
+    if (ats.length > 0 && kind !== 'group') {
+      return fail('at-unsupported', { detail: 'mentions need a group chat' });
+    }
 
     const uiConfig = config.bot && config.bot.ui ? config.bot.ui : {};
-    // queueTimeoutMs / bounds can be overridden per call so a test can exercise
-    // busy and composer-empty without editing the config and restarting.
     const queueTimeoutMs = Number((spec && spec.queueTimeoutMs) || uiConfig.queueTimeoutMs) || 0;
     const boundsOverride = spec && Array.isArray(spec.bounds) ? spec.bounds : null;
     const composerTimeoutMs = Number((spec && spec.composerTimeoutMs) || uiConfig.composerTimeoutMs)
       || 15000;
+    const replyTo = spec && spec.replyTo ? String(spec.replyTo) : '';
+    const plan = steps
+      ? { steps, replyTo: replyTo || null }
+      : { text, ats, image: imagePath || null, replyTo: replyTo || null };
+
+    if (album || multiline) plan.multiline = prefix;
+    if (config.mode === 'bot') plan.group = kind === 'group';
+    let boundary;
     const result = await withUiSendLock(queueTimeoutMs, async () => {
       // Pace first: a rate-limited call must not open a chat or touch the
-      // composer. A failure below refunds the token (see the end of the task).
+      // composer. A failure below refunds the token.
       const ticket = botRate.take(kind);
       if (!ticket.ok) return fail('rate-limited', { waitMs: ticket.waitMs });
       let refund = true;
+      if (config.mode === 'bot') plan.observeCommit = () => {
+        boundary = { seq: botEventSeq, at: Date.now() };
+        refund = false;
+      };
       try {
         const contents = await mainUiContents();
         if (!contents) return fail('no-window', { detail: 'no #/main window yet' });
@@ -2496,15 +4363,11 @@
                 height: Number(bounds[3]),
               });
             }
-            // Always show/focus: in bot mode nothing else ever presents the
-            // window, and a never-presented window keeps the composer at 0x0.
             win.show();
             win.focus();
             win.moveTop();
             // The client keeps a same-size `#/blank` window that can sit on top
-            // and freeze this window's layout (composer 0x0). A one-shot
-            // always-on-top flip is the reliable way to get above it; it is
-            // undone immediately so the bot does not fight the user's focus.
+            // and freeze this window's layout (composer 0x0).
             try {
               win.setAlwaysOnTop(true);
               win.setAlwaysOnTop(false);
@@ -2515,20 +4378,84 @@
         } catch (error) {
           log('debug', 'send-text window raise failed:', error && error.message);
         }
-        const opened = await openChatByName(contents, chat);
-        if (!opened.ok) return fail(opened.code, { detail: opened.detail });
+        // Client modals (update prompt) block layout below the chat pane.
+        const dismissed = await dismissClientDialogs(contents);
+        if (dismissed) log('debug', 'send-text dismissed', dismissed, 'client dialog(s)');
+        const lookupMs = Number(uiConfig.chatLookupMs) || 8000;
+        const missTtlMs = Number(uiConfig.chatMissTtlMs) || 60000;
+        const missKey = chat.toLowerCase();
+        const missUntil = chatMissUntil.get(missKey);
+        if (missUntil && missUntil > Date.now()) {
+          return fail('chat-not-found', {
+            detail: `cached miss for ${Math.ceil((missUntil - Date.now()) / 1000)}s (lookup is expensive)`,
+          });
+        }
+        let opened = await openChatByName(contents, chat, lookupMs);
+        if (!opened.ok) {
+          if (opened.code === 'chat-not-found' || opened.code === 'chat-click-ineffective') {
+            chatMissUntil.set(missKey, Date.now() + missTtlMs);
+          }
+          return fail(opened.code, { detail: opened.detail });
+        }
+        chatMissUntil.delete(missKey);
         await new Promise((resolve) => setTimeout(resolve, 900));
-        const submitted = await submitComposer(contents, text, composerTimeoutMs, () => nudgeWindow(contents));
+        let submitted = await submitPlan(contents, plan, composerTimeoutMs, async () => {
+          await dismissClientDialogs(contents);
+          await nudgeWindow(contents);
+        });
+        // First send after a restart races the client's own start-up modal: the
+        // click on the conversation row lands on the modal, the chat never
+        // opens, and the composer reports 0x0. One retry after clearing the
+        // modal is worth more than a longer timeout.
+        if (!boundary && !submitted.ok && submitted.code === 'composer-empty' && (dismissed || 0) > 0) {
+          await dismissClientDialogs(contents);
+          opened = await openChatByName(contents, chat, lookupMs);
+          if (opened.ok) {
+            await new Promise((resolve) => setTimeout(resolve, 900));
+            submitted = await submitPlan(contents, plan, composerTimeoutMs, async () => {
+              await dismissClientDialogs(contents);
+              await nudgeWindow(contents);
+            });
+          }
+        }
         if (!submitted.ok) return fail(submitted.code, { detail: submitted.detail, windowId: contents.id });
         refund = false; // the message really left: the token is spent
-        log('info', 'send-text', 'submitted', `len=${submitted.len}`, `chat=${chat}`, `wid=${contents.id}`);
-        return { ok: true, code: 'ok', chat, len: submitted.len || 0, windowId: contents.id, cost: 'ui' };
+        log('info', imagePath ? 'send-image' : 'send-text', 'submitted',
+            `len=${submitted.len}`, `ats=${submitted.ats || 0}`, `media=${submitted.media || 0}`,
+            `wid=${contents.id}`);
+        return {
+          ok: true,
+          code: 'ok',
+          chat,
+          len: submitted.len || 0,
+          ats: submitted.ats || 0,
+          media: submitted.media || 0,
+          replyTo: replyTo || null,
+          replyPreview: submitted.reply || null,
+          windowId: contents.id,
+          cost,
+        };
       } finally {
         if (refund) botRate.refund(kind);
       }
     });
-    if (!result.ok) log('info', 'send-text', `failed: ${result.code}`, result.detail || '', `chat=${chat}`);
+    if (boundary) {
+      result.boundary = boundary;
+      if (!result.ok) result.uncertain = true;
+    }
+    if (!result.ok) {
+      log('info', imagePath ? 'send-image' : 'send-text', `failed: ${result.code}`);
+    }
     return result;
+  }
+
+  // Text-only and image-only callers keep their old contract.
+  function sendTextViaUi(spec) {
+    return sendMessageViaUi({ ...(spec || {}), image: null });
+  }
+
+  function sendImageViaUi(spec) {
+    return sendMessageViaUi({ ...(spec || {}), text: '', ats: [] });
   }
 
   // Test-only: dump the message container structure so selectors are based on

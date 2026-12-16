@@ -1,0 +1,11 @@
+Host onebot-peer
+    HostName peer.example.invalid
+    Port 22
+    User onebot-link
+    IdentityFile ~/.config/oicq/links/main/id_ed25519
+    UserKnownHostsFile ~/.config/oicq/links/main/known_hosts
+    GlobalKnownHostsFile /dev/null
+    HostKeyAlias onebot-peer
+    UpdateHostKeys no
+    RequestTTY no
+    RemoteForward 127.0.0.1:7443 127.0.0.1:7443

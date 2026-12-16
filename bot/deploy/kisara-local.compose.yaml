@@ -1,0 +1,60 @@
+# Use a separate project and a dedicated env file. KISARA_IMAGE must be
+# the installed immutable image ID. OICQ_NETWORK must already be internal
+# and have the OneBot front-end attached with the alias "oicq".
+name: kisara-oicq-local
+services:
+  kisara:
+    image: ${KISARA_IMAGE:?set the installed image ID}
+    pull_policy: never
+    networks: [onebot]
+    user: "${BOT_UID:?set BOT_UID}:${BOT_GID:?set BOT_GID}"
+    working_dir: /tmp
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    environment:
+      PYTHONPATH: /app/src
+      PYTHONDONTWRITEBYTECODE: "1"
+      KISARA_ENGINE: onebot
+      ONEBOT_WS_URL: "${ONEBOT_WS_URL:-ws://oicq:6700/}"
+      ONEBOT_INSTANCE_ID: "${ONEBOT_INSTANCE_ID:?set a dedicated instance ID}"
+      ONEBOT_ALLOWED_USERS: "${ONEBOT_ALLOWED_USERS:?set the allowed friend IDs}"
+      ONEBOT_PUBLIC_FEATURE: ""
+      ONEBOT_ADMIN_USERS: ""
+      ONEBOT_GROUPS_ENABLED: "false"
+      ONEBOT_ALLOWED_GROUPS: ""
+      # Avoid the chat-disabled fallback echo. Unknown slash commands can
+      # still echo, so never allow another auto-responder as a friend.
+      ONEBOT_CHAT_ENABLED: "true"
+      ONEBOT_CHAT_TRIGGER_RATE: "0"
+      ONEBOT_CHAT_REPLY_TO_MENTIONS: "false"
+      ONEBOT_NEWS_PUSH_ENABLED: "false"
+      ONEBOT_EXPORT_VIDEO_ENABLED: "false"
+      ONEBOT_TAROT_ENABLED: "true"
+      ONEBOT_TAROT_IMAGE_DIR: /app/tarot-cards
+      ONEBOT_STATE_DIR: /runtime/state
+      ONEBOT_NEWS_CACHE_DIR: /runtime/cache
+    volumes:
+      - ./state:/runtime/state
+      - ./cache:/runtime/cache
+      - ${TAROT_DIR:?set TAROT_DIR}:/app/tarot-cards:ro
+    secrets: [onebot_token]
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        ONEBOT_ACCESS_TOKEN="$$(cat /run/secrets/onebot_token)"
+        test -n "$$ONEBOT_ACCESS_TOKEN"
+        export ONEBOT_ACCESS_TOKEN
+        exec python -m kisara
+
+secrets:
+  onebot_token:
+    file: ./onebot.token
+
+networks:
+  onebot:
+    external: true
+    name: "${OICQ_NETWORK:?set the existing internal network name}"

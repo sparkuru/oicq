@@ -1,0 +1,31 @@
+[Unit]
+Description=oicq OneBot 11 front-end for account %i
+Documentation=file:%h/.local/share/oicq-lab/bot/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# One instance per QQ account. Nothing machine- or account-specific lives in
+# this file: `%%i` is the instance label (the account tag), and every path,
+# socket, token and port comes from that label's environment file, written by
+# deploy/install.sh --instance <label>:
+#
+#   ~/.config/oicq/<label>.env    OICQ_NODE / OICQ_BOT_DIR / OICQ_ONEBOT_CONFIG /
+#                                 OICQ_LAB_CTL / OICQ_CLIENT_HOME
+#   ~/.config/oicq/onebot-run     launcher (same for every instance)
+#
+# Two instances therefore differ by label only, which is also what makes them
+# distinguishable in `journalctl --user -u oicq-onebot@<label>`.
+EnvironmentFile=-%h/.config/oicq/%i.env
+Environment=NODE_ENV=production
+WorkingDirectory=%h
+ExecStart=%h/.config/oicq/onebot-run %i
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=oicq-onebot-%i
+
+[Install]
+WantedBy=default.target

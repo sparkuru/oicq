@@ -217,7 +217,15 @@ function normalizeElement(element) {
     }
     case 'grayTip': {
       const tip = element.grayTipElement || {};
-      return { ...base, subType: firstNumber(tip.subElementType), text: '' };
+      const result = { ...base, subType: firstNumber(tip.subElementType), text: '' };
+      const revoke = tip.revokeElement;
+      if (revoke && typeof revoke === 'object') {
+        result.revoke = {
+          operatorUid: nonEmptyString(revoke.operatorUid),
+          origMsgSenderUid: nonEmptyString(revoke.origMsgSenderUid),
+        };
+      }
+      return result;
     }
     case 'ark':
       return { ...base, ...arkFields(element.arkElement) };
@@ -262,6 +270,9 @@ function normalizeMessage(record, fallback) {
     peerUid: peer.peerUid === null ? firstString(base.peerUid) : peer.peerUid,
     senderUid: firstString(raw.senderUid, raw.senderUin, base.senderUid),
     senderUin: firstString(raw.senderUin),
+    // msgType 5 is what the kernel rewrites a message into after a recall; the
+    // OneBot layer uses it to emit notice.group_recall.
+    msgType: firstNumber(raw.msgType),
     time: firstNumber(raw.msgTime, raw.time),
     seq: firstString(raw.msgSeq, raw.msgSeqStr),
     sendType: firstNumber(raw.sendType),

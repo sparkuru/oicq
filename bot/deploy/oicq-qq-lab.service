@@ -1,0 +1,22 @@
+[Unit]
+Description=QQ client in xvfb for the oicq lab (headless, auto-restart)
+Documentation=file:%h/.local/share/oicq-lab/bot/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# `qqctl _run` is the same entry point the interactive lab uses: it exports the
+# isolated HOME, starts xvfb + dbus and then the client with LD_PRELOAD.
+EnvironmentFile=-%h/.config/oicq/env
+ExecStart=%h/.config/oicq/qq-lab-run
+Restart=always
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=oicq-qq-lab
+
+[Install]
+WantedBy=default.target

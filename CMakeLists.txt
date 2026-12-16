@@ -35,6 +35,7 @@ add_custom_command(
           ${OICQ_RUNTIME_DIR}/message.js
           ${OICQ_RUNTIME_DIR}/bot-store.js
           ${OICQ_RUNTIME_DIR}/identity.js
+          ${OICQ_RUNTIME_DIR}/login-policy.js
           ${OICQ_BUILTIN_SOURCES}
           ${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed_runtime.py
   COMMENT "Embedding oicq runtime"
@@ -117,6 +118,10 @@ endif()
 include(CTest)
 
 if(BUILD_TESTING)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND Python3_VERSION VERSION_GREATER_EQUAL "3.9")
+    add_test(NAME bot_app_pause_test
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/bot_app_pause_test.py)
+  endif()
   # The runtime is plain JavaScript: exercise it in Node without Electron.
   find_program(OICQ_NODE NAMES node nodejs)
   if(OICQ_NODE)
@@ -142,6 +147,27 @@ if(BUILD_TESTING)
              COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/anti_recall_pro_test.js)
     add_test(NAME no_update_test
              COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/no_update_test.js)
+    # The OneBot front-end is its own Node process (D12) with its own package;
+    # its tests run here so a runtime change that breaks the bridge contract
+    # fails ctest too.
+    add_test(NAME bot_bridge_test
+             COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/bot_bridge_test.js)
+    add_test(NAME composer_guard_test
+             COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/composer_guard_test.js)
+    add_test(NAME login_policy_test
+             COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/login_policy_test.js)
+    add_test(NAME onebot_test
+             COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/bot/test/run.js)
+    add_test(NAME onebot_wss_test
+             COMMAND ${OICQ_NODE} --test ${CMAKE_CURRENT_SOURCE_DIR}/bot/test/wss.js)
+    add_test(NAME onebot_image_source_test
+             COMMAND ${OICQ_NODE} --test ${CMAKE_CURRENT_SOURCE_DIR}/bot/test/image-source.js)
+    add_test(NAME onebot_image_path_test
+             COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/bot/test/image-path.js)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      add_test(NAME onebot_deploy_test
+               COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/bot/test/deploy.js)
+    endif()
   else()
     message(STATUS "node not found; JavaScript tests skipped")
   endif()

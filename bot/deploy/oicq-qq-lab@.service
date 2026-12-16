@@ -1,0 +1,25 @@
+[Unit]
+Description=QQ client in xvfb for account %i (headless, auto-restart)
+Documentation=file:%h/.local/share/oicq-lab/bot/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Per-account client. `OICQ_LAB_CTL` in the instance environment file points at
+# that account's own lab root controller, so each account gets its own HOME
+# (profile), its own xvfb display and its own bridge socket. One xvfb per
+# instance is the cost of isolation: a display is not shareable between two
+# clients that both want to be the foreground window.
+EnvironmentFile=-%h/.config/oicq/%i.env
+ExecStart=%h/.config/oicq/qq-lab-run %i
+Restart=always
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=oicq-qq-lab-%i
+
+[Install]
+WantedBy=default.target

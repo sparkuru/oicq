@@ -37,6 +37,26 @@ const KERNEL_WHITELIST = Object.freeze({
   'nodeIKernelMsgService/getMsgsBySeqAndCount': true,
   'nodeIKernelProfileService/getUserSimpleInfo': true,
   'nodeIKernelRecentContactService/getFirstScreenRecentContactList': true,
+  // Identity / membership plumbing (T3.3). Read-only except the scene pair,
+  // which only allocates a paging cursor on the kernel side.
+  'nodeIKernelGroupService/createMemberListScene': true,
+  'nodeIKernelGroupService/getNextMemberList': true,
+  'nodeIKernelGroupService/destroyMemberListScene': true,
+  'nodeIKernelGroupService/getMemberInfo': true,
+  'nodeIKernelGroupService/getGroupList': true,
+  'nodeIKernelGroupService/getMemberList': true,
+  // Write methods: only the ones an OneBot action needs, added after the lab
+  // run proved the name and the argument shape (kernel-api.md «动作方法»).
+  'nodeIKernelGroupService/setMemberShutup': true,
+  'nodeIKernelGroupService/setMemberShutUp': true,
+  'nodeIKernelGroupService/setGroupShutUp': true,
+  'nodeIKernelGroupService/getGroupShutUpMemberList': true,
+  'nodeIKernelGroupService/getGroupDetailInfo': true,
+  'nodeIKernelGroupService/getGroupAllInfo': true,
+  'nodeIKernelGroupService/getPrevMemberList': true,
+  'nodeIKernelBuddyService/getBuddyList': true,
+  'nodeIKernelProfileService/getUserDetailInfo': true,
+  'nodeIKernelProfileService/getCoreAndBaseInfo': true,
   getDeviceInfo: true,
 });
 
@@ -83,7 +103,9 @@ function createBridgeServer({ deps, socketPath, token, log, api }) {
   }
 
   function broadcast(event) {
-    cursor = event.cursor;
+    // Host sequence marks UI commit boundaries. The transport also emits
+    // lifecycle frames, so its replay cursor must advance independently.
+    event = { ...event, origin: event.cursor, cursor: ++cursor };
     remember(event);
     stats.events += 1;
     for (const client of clients) {
@@ -113,8 +135,33 @@ function createBridgeServer({ deps, socketPath, token, log, api }) {
       image: params && params.image,
       kind: params && params.kind,
     }),
+    // One composer pass: image (optional), mentions (optional), text.
+    'send.album': async (params) => api.bot.sendRich({
+      chat: params?.chat, kind: params?.kind, steps: params?.steps, album: true,
+    }),
+    'send.multiline': async (params) => api.bot.sendRich({
+      chat: params?.chat, kind: params?.kind, steps: params?.steps, multiline: true,
+    }),
+    'send.rich': async (params) => api.bot.sendRich({
+      chat: params && params.chat,
+      text: params && params.text,
+      ats: params && params.ats,
+      steps: params && params.steps,
+      image: params && params.image,
+      kind: params && params.kind,
+      // Real 19-digit msgId of the message to quote. The UI path needs it to
+      // find the row (`.ml-item[id=<msgId>]`); quotes go out only with a text
+      // body or an image, same as a normal send.
+      replyTo: params && params.replyTo,
+    }),
+    'image.proof': async params => ({
+      ok: true, pixels: api.bot.imageProof(params?.path, params?.sha256),
+    }),
     'msg.get': async (params) => {
       const message = api.bot.getMessage(params && params.msgId);
+      if (message && params?.verifyImages === true) {
+        return { ok: true, message, pixels: api.bot.sentProof(message) };
+      }
       return message ? { ok: true, message } : { ok: false, code: 'not-found' };
     },
     'msg.recent': async (params) => ({
@@ -122,6 +169,89 @@ function createBridgeServer({ deps, socketPath, token, log, api }) {
       messages: api.bot.recentMessages(params && params.peer, (params && params.count) || 20),
     }),
     'peer.resolve': async (params) => api.bot.resolvePeer(params || {}),
+    // Identity surface: the OneBot layer needs lists, not just single lookups,
+    // and every answer here comes from events the kernel already emitted.
+    'peer.self': async () => ({ ok: true, self: api.bot.self() }),
+    'group.list': async () => ({ ok: true, groups: api.bot.groups() }),
+    'friend.list': async () => ({ ok: true, friends: api.bot.friends() }),
+    // Actions that write. Both are thin wrappers over a kernel method whose
+    // shape was verified on the lab (kernel-api.md «动作方法»); the OneBot layer
+    // only translates parameters and retcodes.
+    'message.recall': async (params) => {
+      const peer = params && params.peer;
+      const msgIds = params && params.msgIds;
+      if (!peer || !Array.isArray(msgIds) || msgIds.length === 0) {
+        return { ok: false, code: 'bad-params' };
+      }
+      const response = await api.kernel.call(
+        'nodeIKernelMsgService/recallMsg',
+        [{ peer, msgIds: msgIds.map(String) }],
+        { timeout: (params && params.timeout) || undefined },
+      );
+      const ok = response.promiseStatue === 'full';
+      if (ok) {
+        // Ask the kernel to hand the rewritten records back, so the OneBot
+        // notice is produced from real data even with no chat window open.
+        for (const msgId of msgIds) {
+          const message = api.bot.getMessage(String(msgId));
+          if (!message) continue;
+          await api.bot.refreshAfterRecall({
+            chatType: message.chatType,
+            peerUid: message.peerUid,
+          }, message.seq).catch(() => {});
+        }
+      }
+      return {
+        ok,
+        promiseStatue: response.promiseStatue,
+        result: response.body,
+      };
+    },
+    'group.ban': async (params) => {
+      const groupCode = params && params.groupCode;
+      const memberUid = params && params.memberUid;
+      if (!groupCode || !memberUid) return { ok: false, code: 'bad-params' };
+      const response = await api.kernel.call(
+        'nodeIKernelGroupService/setMemberShutUp',
+        [{
+          groupCode: String(groupCode),
+          memberUid: String(memberUid),
+          shutupTime: Number(params.seconds) || 0,
+        }],
+        { timeout: (params && params.timeout) || undefined },
+      );
+      return {
+        ok: response.promiseStatue === 'full',
+        promiseStatue: response.promiseStatue,
+        result: response.body,
+      };
+    },
+    'group.members': async (params) => api.bot.groupMembers(params && params.groupId, {
+      refresh: Boolean(params && params.refresh),
+      pageSize: params && params.pageSize,
+    }),
+    'group.coverage': async (params) => ({ ok: true, coverage: api.bot.groupCoverage(params && params.groupId) }),
+    'identity.backfill': async (params) => api.bot.backfillProfiles(params && params.limit),
+    'identity.pending': async () => ({ ok: true, uids: api.bot.pendingUids() }),
+    'identity.stats': async () => ({ ok: true, stats: api.bot.identityStats() }),
+    'identity.lastMemberInfo': async () => ({ ok: true, info: api.bot.lastMemberInfo() }),
+    'identity.lastGroupAll': async () => ({ ok: true, info: api.bot.lastGroupAll() }),
+    // Login surface (T5): state, QR image from the login page, frame-level
+    // quick login. No DOM injection, no clicks.
+    'login.state': async () => ({ ok: true, ...api.bot.loginStatus() }),
+    'login.qr': async () => api.bot.loginQr(),
+    'login.quick': async (params) => api.bot.loginQuick(params || {}),
+    'login.reconnect': async (params) => api.bot.loginReconnect(params && params.reason),
+    // The only manual exit from a kick hold. The socket is 0600 and every
+    // connection has already presented bot.token, so this is a local operator
+    // action by construction; there is no other way back in on purpose.
+    'login.resume': async (params) => api.bot.loginResume(params || {}),
+    // Lab hook, gated by bot.login.replayKick: feed a recorded kick frame into
+    // the observer. Refuses with `disabled` unless the config says otherwise.
+    'login.kickReplay': async (params) => api.bot.loginKickReplay(params && params.frame),
+    // Lab hook: driving the real UI from outside needs a way to look at it.
+    // `bot.ui.eval` is false by default and the handler is a no-op then.
+    'ui.eval': async (params) => api.bot.uiEval(params && params.code),
     'kernel.call': async (params) => {
       const method = params && params.method;
       if (!KERNEL_WHITELIST[method]) return { ok: false, code: 'method-not-allowed', method };
@@ -133,6 +263,9 @@ function createBridgeServer({ deps, socketPath, token, log, api }) {
     state: async () => ({
       ok: true,
       mode: api.bot.mode,
+      multiline: api.bot.mode === 'bot',
+      multilineImage: api.bot.mode === 'bot',
+      album: api.bot.mode === 'bot',
       store: api.bot.store(),
       identity: api.bot.identity(),
       clients: clients.size,
