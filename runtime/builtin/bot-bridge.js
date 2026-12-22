@@ -28,7 +28,12 @@
 const RING_SIZE = 500;
 const HELLO_TIMEOUT_MS = 5000;
 const HEARTBEAT_MS = 15000;
-const MAX_LINE_BYTES = 1 << 20;
+// Requests stay at the old 1 MiB cap. The write side uses the bot client's
+// 4 MiB line budget: a forward.get answer reserves envelope space inside that
+// budget, and an event queued behind one is not dropped just because the peer
+// is a little slow.
+const MAX_REQUEST_BYTES = 1 << 20;
+const MAX_LINE_BYTES = 4 << 20;
 const KERNEL_WHITELIST = Object.freeze({
   'nodeIKernelMsgService/getAioFirstViewLatestMsgsAndAddActiveChat': true,
   'nodeIKernelMsgService/setMsgRead': true,
@@ -89,9 +94,14 @@ function createBridgeServer({ deps, socketPath, token, log, api }) {
   function writeLine(socket, value) {
     if (socket.destroyed) return false;
     const line = `${JSON.stringify(value)}\n`;
+    if (Buffer.byteLength(line, 'utf8') > MAX_LINE_BYTES) return false;
     if (socket.writableLength > MAX_LINE_BYTES) return false;
     try {
-      return socket.write(line);
+      // A false return from write() is backpressure, not a failed write: the
+      // bytes are queued. Only an exception or the checks above mean the line
+      // was refused.
+      socket.write(line);
+      return true;
     } catch {
       return false;
     }
@@ -154,6 +164,16 @@ function createBridgeServer({ deps, socketPath, token, log, api }) {
       // body or an image, same as a normal send.
       replyTo: params && params.replyTo,
     }),
+    // Native file/video send (P17). The OneBot front end owns the root
+    // restriction and the stable snapshot; the runtime validates size, md5,
+    // name and file again before touching the composer.
+    'send.attachment': async (params) => (typeof api.bot.sendAttachment === 'function'
+      ? api.bot.sendAttachment({
+        chat: params && params.chat,
+        kind: params && params.kind,
+        steps: params && params.steps,
+      })
+      : { ok: false, code: 'unsupported', detail: 'runtime has no attachment send' }),
     'image.proof': async params => ({
       ok: true, pixels: api.bot.imageProof(params?.path, params?.sha256),
     }),
@@ -163,6 +183,52 @@ function createBridgeServer({ deps, socketPath, token, log, api }) {
         return { ok: true, message, pixels: api.bot.sentProof(message) };
       }
       return message ? { ok: true, message } : { ok: false, code: 'not-found' };
+    },
+    // Inbound original image: the parameter is the opaque token carried by the
+    // image segment, never a path. The registry decides whether it is known,
+    // still cached and inside an allowed source root. `imageResolve` is the
+    // async variant that may ask the kernel for a not-yet-downloaded original;
+    // an older runtime only has the synchronous `imageGet`.
+    'image.get': async (params) => (typeof api.bot.imageResolve === 'function'
+      ? api.bot.imageResolve(params && params.file)
+      : api.bot.imageGet(params && params.file)),
+    // Inbound ordinary file: the parameter is the opaque token carried by the
+    // file segment's attachmentId, never a path, a file name or a source.
+    'file.get': async (params) => (typeof api.bot.fileResolve === 'function'
+      ? api.bot.fileResolve(params && params.file)
+      : { ok: false, code: 'unsupported', detail: 'runtime has no file registry' }),
+    // Inbound voice: the only parameter is the opaque token carried by the
+    // audio segment's recordId. No path, name or QQ id can enter the request.
+    // The answer is either {ok:true,file,size,md5,format} or {ok:false,code}.
+    'record.get': async (params) => {
+      if (typeof api.bot.recordResolve !== 'function') return { ok: false, code: 'unsupported' };
+      let answer;
+      try {
+        answer = await api.bot.recordResolve(params && params.file);
+      } catch {
+        return { ok: false, code: 'failed' };
+      }
+      if (answer && answer.ok) {
+        return {
+          ok: true,
+          file: answer.file,
+          size: answer.size,
+          md5: answer.md5,
+          format: 'silk',
+        };
+      }
+      return { ok: false, code: (answer && answer.code) || 'failed' };
+    },
+    // Inbound merged forward: the only parameter is the opaque token. The
+    // runtime already holds the peer/root/current source, so a client cannot
+    // name a conversation, a root message or a nested node.
+    'forward.get': async (params) => {
+      if (typeof api.bot.forwardGet !== 'function') return { ok: false, code: 'unsupported' };
+      try {
+        return await api.bot.forwardGet(params && params.id);
+      } catch {
+        return { ok: false, code: 'failed' };
+      }
     },
     'msg.recent': async (params) => ({
       ok: true,
@@ -266,8 +332,12 @@ function createBridgeServer({ deps, socketPath, token, log, api }) {
       multiline: api.bot.mode === 'bot',
       multilineImage: api.bot.mode === 'bot',
       album: api.bot.mode === 'bot',
+      // True only when this runtime actually exposes the native file/video
+      // path; an older runtime answers false and the front end stays closed.
+      attachment: api.bot.mode === 'bot' && typeof api.bot.sendAttachment === 'function',
       store: api.bot.store(),
       identity: api.bot.identity(),
+      image: api.bot.imageSummary(),
       clients: clients.size,
       stats: { ...stats },
     }),
@@ -284,7 +354,10 @@ function createBridgeServer({ deps, socketPath, token, log, api }) {
     stats.rpc += 1;
     try {
       const result = await handler(message.params || {});
-      writeLine(client.socket, { type: 'rpc', id, ok: true, result });
+      if (!writeLine(client.socket, { type: 'rpc', id, ok: true, result })) {
+        // Never leave a caller waiting for a line the transport refused.
+        writeLine(client.socket, { type: 'rpc', id, ok: false, error: { code: 'too-large' } });
+      }
     } catch (error) {
       writeLine(client.socket, {
         type: 'rpc',
@@ -325,7 +398,7 @@ function createBridgeServer({ deps, socketPath, token, log, api }) {
 
     socket.on('data', (chunk) => {
       client.buffer += chunk;
-      if (client.buffer.length > MAX_LINE_BYTES) {
+      if (client.buffer.length > MAX_REQUEST_BYTES) {
         socket.destroy();
         return;
       }
@@ -454,6 +527,8 @@ module.exports = function activate(api, host) {
   return {
     status: 'ok',
     socket: transport,
+    // Read-only bounds, useful to a supervisor and to the bridge harness.
+    limits: { requestBytes: MAX_REQUEST_BYTES, lineBytes: MAX_LINE_BYTES },
     stats: () => bridge.stats(),
     close: () => bridge.close(),
   };

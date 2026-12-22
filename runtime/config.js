@@ -21,6 +21,7 @@
 // (tests/config_test.js) exercise the merge and validation without Electron.
 
 const fs = require('fs');
+const path = require('node:path');
 
 const MODES = ['common', 'bot'];
 
@@ -83,6 +84,27 @@ const DEFAULT_CONFIG = {
     rpc: { timeoutMs: 8000, maxPending: 128 },
     // P6/T2 send pacing. 0 disables the limit for that kind.
     rate: { privatePerSecond: 1, groupPerMinute: 20, burst: 3 },
+    // Inbound original-image registry (P15). `roots` is the allow-list of QQ
+    // media directories; empty means no inbound image is registered at all.
+    // `cacheDir` must be an absolute path both the QQ process and the OneBot
+    // front-end can see at the same location (null = <data root>/images).
+    image: {
+      enabled: true,
+      roots: [],
+      cacheDir: null,
+      maxBytes: 16 * 1024 * 1024,
+      maxEntries: 128,
+      maxTotalBytes: 256 * 1024 * 1024,
+      ttlMs: 24 * 60 * 60 * 1000,
+    },
+    // Inbound voice (P19-B). `roots` is the allow-list of QQ's private Ptt
+    // directories; empty means no inbound voice is registered at all. The
+    // cache lives under bot.image.cacheDir/records so one media directory
+    // serves both.
+    record: {
+      enabled: true,
+      roots: [],
+    },
     // Login policy: frames only in bot mode (no DOM injection).
     //
     // Kick policy (task 1.2). Being kicked off by another device is not a
@@ -346,6 +368,48 @@ function normalize(userConfig) {
     config.bot.rate.groupPerMinute, 20, 0, 6000, warnings, 'bot.rate.groupPerMinute',
   );
   config.bot.rate.burst = numberIn(config.bot.rate.burst, 3, 1, 100, warnings, 'bot.rate.burst');
+
+  config.bot.image.enabled = boolOr(config.bot.image.enabled, true, warnings, 'bot.image.enabled');
+  const imageRoots = arrayOfStrings(config.bot.image.roots, [], warnings, 'bot.image.roots');
+  const absoluteRoots = imageRoots.filter((root) => path.isAbsolute(root) && !root.includes('\0'));
+  if (absoluteRoots.length !== imageRoots.length) {
+    warnings.push('bot.image.roots: only absolute paths without NUL are used');
+  }
+  config.bot.image.roots = [...new Set(absoluteRoots.map((root) => path.normalize(root)))];
+  if (config.bot.image.cacheDir !== null && config.bot.image.cacheDir !== undefined) {
+    config.bot.image.cacheDir = stringOr(config.bot.image.cacheDir, null, warnings, 'bot.image.cacheDir');
+    if (config.bot.image.cacheDir !== null && !path.isAbsolute(config.bot.image.cacheDir)) {
+      warnings.push('bot.image.cacheDir: expected an absolute path; using <data root>/images');
+      config.bot.image.cacheDir = null;
+    }
+  } else {
+    config.bot.image.cacheDir = null;
+  }
+  config.bot.image.maxBytes = numberIn(
+    config.bot.image.maxBytes, 16 * 1024 * 1024, 1024, 1024 * 1024 * 1024, warnings, 'bot.image.maxBytes',
+  );
+  config.bot.image.maxEntries = numberIn(
+    config.bot.image.maxEntries, 128, 1, 4096, warnings, 'bot.image.maxEntries',
+  );
+  config.bot.image.maxTotalBytes = numberIn(
+    config.bot.image.maxTotalBytes, 256 * 1024 * 1024, 0, 8 * 1024 * 1024 * 1024, warnings,
+    'bot.image.maxTotalBytes',
+  );
+  if (config.bot.image.maxTotalBytes < config.bot.image.maxBytes) {
+    warnings.push('bot.image.maxTotalBytes: raised to maxBytes (one image must fit)');
+    config.bot.image.maxTotalBytes = config.bot.image.maxBytes;
+  }
+  config.bot.image.ttlMs = numberIn(
+    config.bot.image.ttlMs, 24 * 60 * 60 * 1000, 0, 7 * 24 * 60 * 60 * 1000, warnings, 'bot.image.ttlMs',
+  );
+
+  config.bot.record.enabled = boolOr(config.bot.record.enabled, true, warnings, 'bot.record.enabled');
+  const recordRoots = arrayOfStrings(config.bot.record.roots, [], warnings, 'bot.record.roots');
+  const absoluteRecordRoots = recordRoots.filter((root) => path.isAbsolute(root) && !root.includes('\0'));
+  if (absoluteRecordRoots.length !== recordRoots.length) {
+    warnings.push('bot.record.roots: only absolute paths without NUL are used');
+  }
+  config.bot.record.roots = [...new Set(absoluteRecordRoots.map((root) => path.resolve(root)))];
 
   config.bot.ui.bounds = validateBounds(config.bot.ui.bounds, warnings, 'bot.ui.bounds')
     || validateBounds(config.test && config.test.windowBounds, [], 'test.windowBounds');

@@ -163,6 +163,18 @@ function makeHarness() {
     assert.strictEqual(rpc.pendingCount(), 0);
   });
 
+  // The download call passes one wrapper object (`{ getReq: request }`); the
+  // RPC layer must deliver that payload unchanged, not unwrap or normalise it.
+  await checkAsync('a single wrapper-object argument is delivered unchanged', async () => {
+    const { sent, rpc, down } = makeHarness();
+    const request = { msgId: 'm', downloadType: 1 };
+    const promise = rpc.call('nodeIKernelMsgService/downloadRichMedia', [{ getReq: request }]);
+    assert.deepStrictEqual(sent[0].command.payload, [{ getReq: request }]);
+    down({ callbackId: sent[0].frame.callbackId, eventName: 'ntApi', promiseStatue: 'full', payload: {} });
+    await promise;
+    assert.strictEqual(rpc.pendingCount(), 0);
+  });
+
   await checkAsync('20 concurrent calls do not cross wires', async () => {
     const { sent, rpc, down } = makeHarness();
     const promises = Array.from({ length: 20 }, (_value, index) =>

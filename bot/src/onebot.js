@@ -19,7 +19,11 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { resolveImage } = require('./image-source.js');
+const attachment = require('./attachment.js');
 const cq = require('./cq.js');
+const record = require('./record.js');
+const { RecordCache } = require('./record-cache.js');
+const { SilkDecoder } = require('./silk-decoder.js');
 const { Observation, intent, sameChat } = require('./confirmation.js');
 
 const RETCODE = {
@@ -58,6 +62,12 @@ const CODE_MAP = {
   'editor-zero-size': RETCODE.internal,
   'paste-not-landed': RETCODE.internal,
   'unavailable': RETCODE.internal,
+  // Attachment refusals from the runtime. Invalid parameters are 1400; a
+  // native path the runtime cannot drive is a capability answer (1403).
+  // A result that may already have submitted is handled as unknown first.
+  'attachment-invalid': RETCODE.badRequest,
+  'file-unsupported': RETCODE.unsupported,
+  'video-unsupported': RETCODE.unsupported,
 };
 
 function retcodeFor(result) {
@@ -65,6 +75,439 @@ function retcodeFor(result) {
   if (result.ok) return RETCODE.ok;
   if (Object.prototype.hasOwnProperty.call(CODE_MAP, result.code)) return CODE_MAP[result.code];
   return RETCODE.internal;
+}
+
+// get_image failure codes: unknown/expired/missing are "this message has no
+// readable original", a denied or mismatching file is a refusal, and a broken
+// cache is an internal error. None of them ever becomes 0.
+const IMAGE_RETCODE = {
+  'invalid-token': RETCODE.notFound,
+  unknown: RETCODE.notFound,
+  expired: RETCODE.notFound,
+  'not-downloaded': RETCODE.notFound,
+  missing: RETCODE.notFound,
+  denied: RETCODE.unsupported,
+  'permission-denied': RETCODE.unsupported,
+  'metadata-mismatch': RETCODE.unsupported,
+  'too-large': RETCODE.unsupported,
+  'unsupported-format': RETCODE.unsupported,
+  invalid: RETCODE.unsupported,
+  disabled: RETCODE.unsupported,
+  'cache-error': RETCODE.internal,
+  unreadable: RETCODE.internal,
+};
+
+function imageRetcode(code) {
+  return Object.prototype.hasOwnProperty.call(IMAGE_RETCODE, code) ? IMAGE_RETCODE[code] : RETCODE.internal;
+}
+
+// Attachment refusal codes. A malformed request is the caller's fault; a
+// policy refusal (outside the roots, special file, too large, wrong format) is
+// a capability answer. Neither ever becomes 0.
+const ATTACHMENT_RETCODE = {
+  'invalid-segment': RETCODE.badRequest,
+  'invalid-path': RETCODE.badRequest,
+  'invalid-name': RETCODE.badRequest,
+  'empty-file': RETCODE.badRequest,
+  'not-local': RETCODE.unsupported,
+  'outside-root': RETCODE.unsupported,
+  'invalid-root': RETCODE.unsupported,
+  symlink: RETCODE.unsupported,
+  'special-file': RETCODE.unsupported,
+  'too-large': RETCODE.unsupported,
+  'not-mp4': RETCODE.unsupported,
+  changed: RETCODE.unsupported,
+  'not-found': RETCODE.notFound,
+  unreadable: RETCODE.internal,
+};
+
+function attachmentRetcode(code) {
+  return Object.prototype.hasOwnProperty.call(ATTACHMENT_RETCODE, code)
+    ? ATTACHMENT_RETCODE[code] : RETCODE.internal;
+}
+
+// A sent file/video is identified by its explicit element type and its bytes.
+// The display name is never evidence: QQ may rename or re-encode it.
+function attachmentMatches(elements, staged) {
+  const visible = (Array.isArray(elements) ? elements : []).filter((element) => element && !element.hidden);
+  if (visible.length !== 1) return false;
+  const element = visible[0];
+  return element.type === staged.kind
+    && String(element.md5 || '').toLowerCase() === staged.md5
+    && Number(element.size) === staged.size;
+}
+
+function attachmentEvidence(target, staged) {
+  return createHash('sha256')
+    .update(JSON.stringify([target.chatType, target.peerUid, 'attachment', staged.kind, staged.md5, staged.size]))
+    .digest('hex');
+}
+
+const IMAGE_TOKEN = /^oicq-image-[0-9a-f]{32}$/;
+
+function registeredImageToken(value) {
+  return typeof value === 'string' && IMAGE_TOKEN.test(value) ? value : null;
+}
+
+// A forwarded record is addressed by the runtime's opaque token, never by the
+// QQ resId, the XML blob or a file name those may contain.
+const FORWARD_TOKEN = /^ofwd_[a-f0-9]{32}$/;
+
+function registeredForwardToken(value) {
+  return typeof value === 'string' && FORWARD_TOKEN.test(value) ? value : null;
+}
+
+// Inbound JSON/Ark card (P19-A). The runtime validates bytesData before it
+// reaches the element, but an old persisted message, a forward answer or a
+// hand-written bridge frame is not trusted here: the exact string is accepted
+// only when it is a valid non-array JSON object within the byte cap. It is
+// never re-serialised, so big integers and key order survive.
+const ARK_JSON_MAX_BYTES = 64 * 1024;
+// The runtime bounds a whole message to the same value before it emits it.
+// This side repeats the bound because a hand-written bridge frame or an old
+// forward answer is not trusted: raw_message escapes every bracket/comma/&
+// and can grow to several times the JSON size.
+const ARK_JSON_TOTAL_BYTES = 256 * 1024;
+
+function arkJsonData(element) {
+  const value = element && element.jsonData;
+  if (typeof value !== 'string' || Buffer.byteLength(value, 'utf8') > ARK_JSON_MAX_BYTES) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  return value;
+}
+
+// A card is data, never a link to follow: it is exposed as a json segment (or
+// the fixed [ark] tag) and the send path still refuses json segments.
+function arkSegment(element) {
+  const data = arkJsonData(element);
+  return data === null
+    ? { type: 'text', data: { text: '[ark]' } }
+    : { type: 'json', data: { data } };
+}
+
+// Keep whole cards in order until the message budget is spent. Everything
+// after it becomes the fixed tag, so no single event can make raw_message
+// unbounded even if the frame did not come from this runtime.
+function capArkSegments(segments) {
+  const list = Array.isArray(segments) ? segments : [];
+  let used = 0;
+  for (const segment of list) {
+    if (!segment || segment.type !== 'json' || !segment.data
+        || typeof segment.data.data !== 'string') continue;
+    const bytes = Buffer.byteLength(segment.data.data, 'utf8');
+    if (used + bytes > ARK_JSON_TOTAL_BYTES) {
+      segment.type = 'text';
+      segment.data = { text: '[ark]' };
+      continue;
+    }
+    used += bytes;
+  }
+  return list;
+}
+
+// Inbound file attachments (P17-C). The runtime registers an opaque
+// `attachmentId`; only that identifier is a download handle. The file name is
+// display data and is never turned into a path here.
+const FILE_TOKEN = /^ofile_[a-f0-9]{32}$/;
+const FILE_MAX_BYTES = 10 * 1024 * 1024;
+// file.get may have to fetch the original first (bounded in the host), so the
+// default 10 s RPC budget is not enough.
+const FILE_TIMEOUT_MS = 30000;
+// A forward record may be assembled from several stored messages.
+const FORWARD_TIMEOUT_MS = 20000;
+// record.get has to read the registered SILK entry (and may wait for the
+// runtime's own bookkeeping), so it gets the same budget as file.get.
+const RECORD_TIMEOUT_MS = 30000;
+const FILE_CHUNK = 64 * 1024;
+const FILE_CHUNK_MAX = 1024 * 1024;
+// Returned by an action that already wrote its frames through a transport
+// stream context. The transport must not append a second response.
+const STREAMED = Object.freeze({ __streamed: true });
+
+// A file cache failure has the same shape as an image cache failure: an
+// unknown/expired entry is 1404, a policy refusal is 1403 and a broken cache is
+// 1500. None of them ever becomes 0.
+const FILE_RETCODE = {
+  'invalid-token': RETCODE.notFound,
+  unknown: RETCODE.notFound,
+  'not-found': RETCODE.notFound,
+  expired: RETCODE.notFound,
+  'not-downloaded': RETCODE.notFound,
+  missing: RETCODE.notFound,
+  denied: RETCODE.unsupported,
+  'permission-denied': RETCODE.unsupported,
+  'metadata-mismatch': RETCODE.unsupported,
+  'too-large': RETCODE.unsupported,
+  'unsupported-format': RETCODE.unsupported,
+  unsupported: RETCODE.unsupported,
+  invalid: RETCODE.unsupported,
+  disabled: RETCODE.unsupported,
+  'unknown-method': RETCODE.unsupported,
+  'method-not-allowed': RETCODE.unsupported,
+  busy: RETCODE.rateLimited,
+  timeout: RETCODE.internal,
+  'cache-error': RETCODE.internal,
+  unreadable: RETCODE.internal,
+};
+
+function fileRetcode(code) {
+  return Object.prototype.hasOwnProperty.call(FILE_RETCODE, code) ? FILE_RETCODE[code] : RETCODE.internal;
+}
+
+// forward.get reads one registered forward record. Same shape as the file cache
+// answers: an unknown/expired token is 1404, a policy refusal is 1403 and a
+// broken record is 1500. Nothing ever becomes 0.
+const FORWARD_RETCODE = {
+  'bad-params': RETCODE.badRequest,
+  'invalid-token': RETCODE.notFound,
+  unknown: RETCODE.notFound,
+  'not-found': RETCODE.notFound,
+  expired: RETCODE.notFound,
+  missing: RETCODE.notFound,
+  'not-downloaded': RETCODE.notFound,
+  denied: RETCODE.unsupported,
+  'permission-denied': RETCODE.unsupported,
+  'metadata-mismatch': RETCODE.unsupported,
+  'too-large': RETCODE.unsupported,
+  'unsupported-format': RETCODE.unsupported,
+  unsupported: RETCODE.unsupported,
+  invalid: RETCODE.unsupported,
+  disabled: RETCODE.unsupported,
+  'unknown-method': RETCODE.unsupported,
+  'method-not-allowed': RETCODE.unsupported,
+  'rate-limited': RETCODE.rateLimited,
+  busy: RETCODE.rateLimited,
+  timeout: RETCODE.internal,
+  'cache-error': RETCODE.internal,
+  unreadable: RETCODE.internal,
+};
+
+function forwardRetcode(code) {
+  return Object.prototype.hasOwnProperty.call(FORWARD_RETCODE, code) ? FORWARD_RETCODE[code] : RETCODE.internal;
+}
+
+// get_record answers: an unknown/expired record is 1404, a policy refusal
+// (wrong format, oversized, denied) is 1403, backpressure is 1406 and a broken
+// cache or undecodable media is 1500. Nothing ever becomes 0.
+const RECORD_RETCODE = {
+  'bad-params': RETCODE.badRequest,
+  'invalid-token': RETCODE.notFound,
+  unknown: RETCODE.notFound,
+  'not-found': RETCODE.notFound,
+  expired: RETCODE.notFound,
+  'not-downloaded': RETCODE.notFound,
+  missing: RETCODE.notFound,
+  denied: RETCODE.unsupported,
+  'permission-denied': RETCODE.unsupported,
+  'metadata-mismatch': RETCODE.unsupported,
+  'too-large': RETCODE.unsupported,
+  'unsupported-format': RETCODE.unsupported,
+  unsupported: RETCODE.unsupported,
+  invalid: RETCODE.unsupported,
+  disabled: RETCODE.unsupported,
+  'not-file': RETCODE.unsupported,
+  'rate-limited': RETCODE.rateLimited,
+  busy: RETCODE.rateLimited,
+  timeout: RETCODE.internal,
+  'cache-error': RETCODE.internal,
+  'cache-refused': RETCODE.internal,
+  unreadable: RETCODE.internal,
+  changed: RETCODE.internal,
+  'decode-failed': RETCODE.internal,
+  'invalid-pcm': RETCODE.internal,
+};
+
+function recordRetcode(code) {
+  return Object.prototype.hasOwnProperty.call(RECORD_RETCODE, code) ? RECORD_RETCODE[code] : RETCODE.internal;
+}
+
+// A bridge code is a short token, never a path or a free-form message. Wording
+// echoes only the token shape, so a malformed code cannot leak a location.
+function bridgeCode(value) {
+  return typeof value === 'string' && /^[a-z0-9][a-z0-9-]{0,39}$/i.test(value) ? value : 'unknown';
+}
+
+function fileSize(value) {
+  const number = typeof value === 'number' ? value
+    : typeof value === 'string' && /^\d{1,16}$/.test(value) ? Number(value) : NaN;
+  return Number.isSafeInteger(number) && number >= 0 ? number : null;
+}
+
+// Forward senders arrive as a decimal uin string. Anything else (a uid, a
+// path, an unsafe integer) becomes null instead of being echoed.
+function forwardUin(value) {
+  const digits = typeof value === 'string' ? value
+    : typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? String(value) : '';
+  if (!/^(0|[1-9]\d{0,15})$/.test(digits)) return null;
+  const number = Number(digits);
+  return Number.isSafeInteger(number) ? number : null;
+}
+
+function forwardTime(value) {
+  const number = typeof value === 'number' ? value
+    : typeof value === 'string' && /^\d{1,16}$/.test(value) ? Number(value) : NaN;
+  return Number.isSafeInteger(number) && number >= 0 ? number : 0;
+}
+
+// Display-only name. Separators, control characters, dot names and anything
+// that could be mistaken for a download token are dropped; without a valid
+// attachment id nothing here ever looks downloadable.
+function displayFileName(value) {
+  if (typeof value !== 'string') return '';
+  const name = value.trim();
+  if (!name || Buffer.byteLength(name) > 255) return '';
+  if (/[\u0000-\u001f\u007f]/.test(name)) return '';
+  if (/[\\/]/.test(name) || name === '.' || name === '..' || name.split('.').includes('..')) return '';
+  if (/^[A-Za-z]:/.test(name) || FILE_TOKEN.test(name)) return '';
+  return name;
+}
+
+function chunkSize(value) {
+  if (value === undefined || value === null || value === '') return FILE_CHUNK;
+  const number = typeof value === 'number' ? value
+    : typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN;
+  if (!Number.isSafeInteger(number) || number < 1) return null;
+  return Math.min(number, FILE_CHUNK_MAX);
+}
+
+function fileError(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
+// Open without following a final symlink and without blocking on a special
+// file. The descriptor's own stat is what the caller validates.
+function openRegular(file) {
+  let fd;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
+      | (fs.constants.O_NONBLOCK || 0));
+  } catch (error) {
+    if (error.code === 'ELOOP') throw fileError('not-file', 'cache entry is a link');
+    if (error.code === 'ENOENT') throw fileError('missing', 'cache entry is missing');
+    throw fileError('unreadable', 'cache entry is unreadable');
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    // A second name for the same inode would let an outside writer change the
+    // bytes after verification, so multiply linked files are refused too.
+    if (!stat.isFile() || stat.nlink !== 1) throw fileError('not-file', 'cache entry is not a private regular file');
+    return { fd, stat };
+  } catch (error) {
+    fs.closeSync(fd);
+    throw error;
+  }
+}
+
+// MD5 over exactly `size` bytes, read positionally so the descriptor stays
+// usable for a later streaming pass.
+function digestFd(fd, size) {
+  const hash = createHash('md5');
+  const buffer = Buffer.allocUnsafe(Math.min(FILE_CHUNK, Math.max(1, size)));
+  let total = 0;
+  while (total < size) {
+    const read = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - total), total);
+    if (!read) throw fileError('changed', 'cache entry shrank');
+    hash.update(buffer.subarray(0, read));
+    total += read;
+  }
+  return hash.digest('hex');
+}
+
+// Read exactly one bounded entry through an already validated descriptor.
+function readFd(fd, size) {
+  const buffer = Buffer.allocUnsafe(size);
+  let total = 0;
+  while (total < size) {
+    const read = fs.readSync(fd, buffer, total, size - total, total);
+    if (!read) throw fileError('changed', 'cache entry shrank');
+    total += read;
+  }
+  return buffer;
+}
+
+// Older runtimes (or a default `bot.image.roots: []`) do not register an
+// original, but their fileId/fileName is still useful to a client for display
+// and de-duplication. It is not a get_image handle: paths, URLs, drive letters,
+// traversal, control characters and anything that looks like a registration
+// token are dropped instead of being passed off as one.
+function legacyImageFile(element) {
+  const candidate = element.fileId || element.fileName;
+  if (typeof candidate !== 'string') return '';
+  const value = candidate.trim();
+  if (!value || value.length > 255 || /[\u0000-\u001f\u007f]/.test(value)) return '';
+  if (value === '.' || value === '..' || value.split('.').includes('..')) return '';
+  if (IMAGE_TOKEN.test(value) || value.startsWith('oicq-image-')) return '';
+  if (/^[A-Za-z]:[\\/]/.test(value) || /^[\\/]/.test(value) || /[\\/]/.test(value)) return '';
+  if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return '';
+  return value;
+}
+
+// The safe projections shared by top-level events/get_msg and the nested
+// elements of a forwarded record. Media only carries a registered opaque token
+// or the sanitized legacy display id; no QQ-internal id or path survives here.
+function atSegment(element) {
+  return { type: 'at', data: { qq: element.uin ? String(element.uin) : String(element.uid || '') } };
+}
+
+function faceSegment(element) {
+  return { type: 'face', data: { id: String(element.id ?? element.faceId ?? '') } };
+}
+
+function imageSegment(element) {
+  return {
+    type: 'image',
+    data: { file: registeredImageToken(element.imageId) || legacyImageFile(element), url: '' },
+  };
+}
+
+function fileSegment(element) {
+  // Only the runtime's opaque attachment id is a handle. Everything else is
+  // display metadata: a missing/invalid id stays absent instead of being
+  // replaced by a file name that looks downloadable.
+  const fileId = typeof element.attachmentId === 'string'
+    && FILE_TOKEN.test(element.attachmentId) ? element.attachmentId : '';
+  const size = fileSize(element.size);
+  return {
+    type: 'file',
+    data: {
+      file: displayFileName(element.fileName),
+      ...(fileId ? { file_id: fileId } : {}),
+      ...(size === null ? {} : { file_size: size, size }),
+    },
+  };
+}
+
+// A forward is only representable as its registered token. The resId, XML,
+// title and file name are never turned into a segment or a fallback value.
+function forwardSegment(element) {
+  const id = registeredForwardToken(element.forwardId);
+  return id ? { type: 'forward', data: { id } } : null;
+}
+
+// Inside a forwarded record the legacy fallbacks are not allowed: an
+// unregistered QQ image id or file name (even a plain alphanumeric one) is
+// internal, so the segment keeps an empty file instead.
+function forwardImageSegment(element) {
+  return {
+    type: 'image',
+    data: { file: registeredImageToken(element.imageId) || '', url: '' },
+  };
+}
+
+// A nested mention may name a QQ number or @all. The NT uid is never passed
+// through as if it were a QQ number; anything else becomes a fixed tag.
+function forwardAtSegment(element) {
+  const uin = element.uin === undefined || element.uin === null ? '' : String(element.uin);
+  if (uin === 'all' || /^[1-9]\d{0,11}$/.test(uin)) {
+    return { type: 'at', data: { qq: uin } };
+  }
+  return { type: 'text', data: { text: '[at]' } };
 }
 
 // Message ids: keep the last N so a delete_msg right after a send always maps
@@ -225,6 +668,13 @@ function toInt(value) {
 // when the client was idle. The bridge client's default RPC timeout (10 s) is
 // shorter than that, so sends ask for their own budget.
 const SEND_TIMEOUT_MS = 30000;
+// get_image may wait for an on-demand original download in the host (bounded
+// there, 15 s by default). The default 10 s RPC budget would expire first.
+const IMAGE_TIMEOUT_MS = 20000;
+// A snapshot is deleted as soon as the RPC answered. If the answer was lost or
+// uncertain the runtime may still be uploading, so the file is kept for a
+// bounded delay instead of being removed under a live send.
+const ATTACHMENT_RETENTION_MS = 5 * 60 * 1000;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -243,6 +693,29 @@ class OneBot extends EventEmitter {
     this.pendingSend = new Map();
     this.observers = new Set();
     this.imageConfig = options.imageConfig;
+    // Native file/video sending is off unless attachmentRoots names at least
+    // one directory. `attachmentConfig` is the whole onebot config object.
+    const attachmentConfig = options.attachmentConfig || options;
+    this.attachmentRoots = attachmentConfig.attachmentRoots;
+    this.attachmentMaxBytes = attachmentConfig.attachmentMaxBytes;
+    this.attachmentTmpDir = attachmentConfig.attachmentTmpDir;
+    this.attachmentRetentionMs = attachmentConfig.attachmentRetentionMs;
+    // Inbound voice: the cache sits beside the runtime's records and the
+    // decoder is a bounded worker pool. All knobs are optional.
+    const recordConfig = options.recordConfig || attachmentConfig || options;
+    this.recordCache = new RecordCache({
+      ttlMs: recordConfig.recordCacheTtlMs,
+      maxBytes: recordConfig.recordCacheMaxBytes,
+      cleanupIntervalMs: recordConfig.recordCacheCleanupIntervalMs,
+      log: this.log,
+    });
+    this.recordDecoder = new SilkDecoder({
+      concurrency: recordConfig.recordDecodeConcurrency,
+      timeoutMs: recordConfig.recordDecodeTimeoutMs,
+      maxQueue: recordConfig.recordDecodeQueue,
+      workerPath: recordConfig.recordWorkerPath,
+    });
+    this.recordPending = new Map();
     this.exclusiveWriter = options.exclusiveWriter === true;
     this.observeMs = options.observeMs ?? 4000;
     const invalidate = () => { for (const observer of this.observers) observer.invalid = true; };
@@ -378,6 +851,25 @@ class OneBot extends EventEmitter {
     return [];
   }
 
+  // Kisara checks both participants before accepting a private quote.
+  async privateTarget(message) {
+    const self = this.self.user_id;
+    if (Number(message.chatType) !== 1 || !Number.isSafeInteger(self) || self <= 0
+        || !message.peerUid || !message.senderUid) return;
+    if (message.senderUid !== this.self.uid) {
+      if (message.senderUid === message.peerUid && Number(message.senderUin) !== self) return self;
+      return;
+    }
+    if (Number(message.senderUin) !== self) return;
+    try {
+      const peer = await this.bridge.request('peer.resolve', { uid: message.peerUid }, 1500);
+      if (!peer?.ok || peer.chatType !== 1 || peer.peerUid !== message.peerUid
+          || !/^[1-9]\d*$/.test(peer.uin)) return;
+      const target = Number(peer.uin);
+      if (Number.isSafeInteger(target) && target !== self) return target;
+    } catch { /* Keep the cached message usable when the directory is unavailable. */ }
+  }
+
   senderOf(message) {
     const uin = message.senderUin ? toInt(message.senderUin) : null;
     return {
@@ -397,10 +889,18 @@ class OneBot extends EventEmitter {
       if (element.type === 'text') {
         segments.push({ type: 'text', data: { text: element.text || '' } });
       } else if (element.type === 'at') {
-        segments.push({ type: 'at', data: { qq: element.uin ? String(element.uin) : String(element.uid || '') } });
+        segments.push(atSegment(element));
       } else if (element.type === 'image') {
-        const file = element.fileId || element.fileName || '';
-        segments.push({ type: 'image', data: { file, url: element.url || '' } });
+        // Prefer the token registered inside the QQ process. Without one
+        // (default roots, old runtime) keep only a safe non-path legacy id:
+        // get_image still accepts nothing but a registration token.
+        segments.push(imageSegment(element));
+      } else if (element.type === 'file') {
+        segments.push(fileSegment(element));
+      } else if (element.type === 'audio') {
+        // Only the runtime token is a handle; an unregistered voice message is
+        // the fixed [audio] tag without its id, name or path.
+        segments.push(record.recordSegment(element));
       } else if (element.type === 'reply') {
         // Same id space clients see: the quoted message's short id, so a client
         // can echo it back as [CQ:reply,id=…] and get the same quote.
@@ -412,12 +912,18 @@ class OneBot extends EventEmitter {
           data: { id: String(this.ids.shortFor(source)) },
         });
       } else if (element.type === 'face') {
-        segments.push({ type: 'face', data: { id: String(element.id ?? element.faceId ?? '') } });
+        segments.push(faceSegment(element));
+      } else if (element.type === 'ark') {
+        segments.push(arkSegment(element));
+      } else if (element.type === 'multiForward') {
+        segments.push(forwardSegment(element)
+          || { type: 'text', data: { text: '[multiForward]' } });
       } else {
         // Keep the shape visible instead of dropping the element.
         segments.push({ type: 'text', data: { text: `[${element.type}]` } });
       }
     }
+    capArkSegments(segments);
     const sender = this.senderOf(message);
     const event = {
       time: Math.floor(Number(message.time) || Date.now() / 1000),
@@ -437,6 +943,12 @@ class OneBot extends EventEmitter {
         card: sender.card || '',
         sex: 'unknown',
         age: 0,
+        ...(isGroup && message.senderRole?.expires > Date.now()
+          && message.senderRole.groupId === String(message.peerUid)
+          && message.senderRole.uid === message.senderUid && !!message.senderUid
+          && message.senderRole.uin === String(sender.user_id)
+          && ['owner', 'admin', 'member'].includes(message.senderRole.role)
+          ? { role: message.senderRole.role } : {}),
       },
       raw: {
         uid: sender.uid,
@@ -446,6 +958,61 @@ class OneBot extends EventEmitter {
     };
     if (isGroup) event.group_id = toInt(message.peerUid);
     return event;
+  }
+
+  // Nested elements of a forwarded record. Same safe projections as a
+  // top-level event, but deliberately no id-table writes: a nested reply must
+  // not allocate a short id or become a quote, and a recall tip must not
+  // become a notice.
+  forwardSegments(elems) {
+    const segments = [];
+    for (const element of Array.isArray(elems) ? elems : []) {
+      if (!element || typeof element !== 'object' || element.hidden) continue;
+      if (element.type === 'text') {
+        segments.push({ type: 'text', data: { text: typeof element.text === 'string' ? element.text : '' } });
+      } else if (element.type === 'at') {
+        segments.push(forwardAtSegment(element));
+      } else if (element.type === 'image') {
+        segments.push(forwardImageSegment(element));
+      } else if (element.type === 'file') {
+        segments.push(fileSegment(element));
+      } else if (element.type === 'audio') {
+        // Forwarded nodes get the same projection: token or [audio], never an
+        // internal id or a file name.
+        segments.push(record.recordSegment(element));
+      } else if (element.type === 'face') {
+        segments.push(faceSegment(element));
+      } else if (element.type === 'ark') {
+        segments.push(arkSegment(element));
+      } else if (element.type === 'multiForward') {
+        // Nested forwards stay a token; they are never expanded here.
+        segments.push(forwardSegment(element)
+          || { type: 'text', data: { text: '[multiForward]' } });
+      } else {
+        // reply / grayTip / video / audio / … carry ids we have no safe
+        // mapping for in this context. Keep only a fixed, sanitized tag.
+        const type = typeof element.type === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(element.type)
+          ? element.type : 'unknown';
+        segments.push({ type: 'text', data: { text: `[${type}]` } });
+      }
+    }
+    return capArkSegments(segments);
+  }
+
+  forwardMessages(rows) {
+    const messages = [];
+    for (const row of rows) {
+      if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+      messages.push({
+        sender: {
+          user_id: forwardUin(row.senderUin),
+          nickname: typeof row.nickname === 'string' ? row.nickname : '',
+        },
+        time: forwardTime(row.time),
+        message: this.forwardSegments(row.elems),
+      });
+    }
+    return messages;
   }
 
   toRecallEvent(message, revoke) {
@@ -510,14 +1077,18 @@ class OneBot extends EventEmitter {
   }
 
   // --------------------------------------------------------------- actions
-  async action(name, params = {}) {
+  // `context` is transport-owned and only streaming actions use it: it frames
+  // each answer with the request echo and applies socket backpressure. HTTP
+  // passes nothing, which is how a stream action is refused there.
+  async action(name, params = {}, context) {
     this.stats.actions += 1;
     const handler = Object.hasOwn(this.actions, name) && this.actions[name];
     if (!handler) {
       return this.fail(RETCODE.unsupported, `unsupported action: ${name}`, params.echo);
     }
     try {
-      const data = await handler.call(this, params || {});
+      const data = await handler.call(this, params || {}, context);
+      if (data === STREAMED) return STREAMED;
       if (data && data.__failed) {
         this.stats.failed += 1;
         return this.fail(data.retcode, data.wording, params.echo);
@@ -653,8 +1224,8 @@ class OneBot extends EventEmitter {
         steps.push({ type: 'image', path: file });
         continue;
       }
-      // face / record / video / file / json / … are not implemented on the UI
-      // path.
+      // face / record / json / … are not implemented on the UI path. file and
+      // video never reach here: submit() routes them to send.attachment.
       unsupported.push(type);
     }
     return { steps, unsupported, replyTo };
@@ -682,6 +1253,11 @@ class OneBot extends EventEmitter {
   }
 
   async submit(target, segments) {
+    // Native file/video is its own RPC and never shares a composer pass with
+    // text, mentions, images or a quote.
+    const attachments = segments.filter((segment) => segment
+      && (segment.type === 'file' || segment.type === 'video'));
+    if (attachments.length) return this.submitAttachment(target, segments, attachments);
     const { steps, unsupported, replyTo } = this.plan(segments);
     if (unsupported.length) {
       const kind = unsupported[0];
@@ -758,6 +1334,249 @@ class OneBot extends EventEmitter {
     }
   }
 
+  attachmentTmpBase() {
+    const botDir = process.env.OICQ_BOT_DIR;
+    const root = this.attachmentTmpDir || process.env.TMPDIR
+      || (botDir && path.resolve(botDir, '../run')) || os.tmpdir();
+    return path.resolve(root);
+  }
+
+  async submitAttachment(target, segments, attachments) {
+    if (segments.length !== 1 || attachments.length !== 1) {
+      return {
+        __failed: true,
+        retcode: RETCODE.unsupported,
+        wording: 'attachment-unsupported: a file or video must be the only segment',
+      };
+    }
+    const segment = attachments[0];
+    const kind = segment.type;
+    let roots;
+    try {
+      roots = attachment.resolveRoots(this.attachmentRoots);
+    } catch (error) {
+      if (!(error instanceof attachment.AttachmentError)) {
+        this.log('warn', 'attachment root validation failed:', error && error.message);
+        return { __failed: true, retcode: RETCODE.unsupported,
+          wording: 'attachment-invalid-root: attachment configuration is invalid' };
+      }
+      return { __failed: true, retcode: attachmentRetcode(error.code),
+        wording: `attachment-${error.code}: ${error.message}` };
+    }
+    if (!roots.length) {
+      return {
+        __failed: true,
+        retcode: RETCODE.unsupported,
+        wording: 'attachment-disabled: onebot.attachmentRoots is empty',
+      };
+    }
+    // Capability first: an old bridge must be refused before a byte is staged.
+    let state;
+    try {
+      state = await this.bridge.request('state');
+    } catch (error) {
+      const code = error && error.code;
+      return {
+        __failed: true,
+        retcode: code === 'unknown-method' ? RETCODE.unsupported : RETCODE.internal,
+        wording: code === 'unknown-method'
+          ? 'attachment-unsupported: bridge has no attachment capability'
+          : `attachment-state: bridge ${code || 'failed'}`,
+      };
+    }
+    if (!state || state.attachment !== true) {
+      return {
+        __failed: true,
+        retcode: RETCODE.unsupported,
+        wording: 'attachment-unsupported: bridge does not report attachment support',
+      };
+    }
+    const maxBytes = Number(this.attachmentMaxBytes);
+    const limit = Number.isSafeInteger(maxBytes) && maxBytes > 0
+      ? maxBytes : attachment.DEFAULT_MAX_BYTES;
+    let staged;
+    try {
+      const base = this.attachmentTmpBase();
+      fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+      staged = attachment.stage({
+        kind,
+        data: segment.data || {},
+        roots,
+        maxBytes: limit,
+        tmpBase: base,
+      });
+    } catch (error) {
+      // Paths and raw filesystem errors stay in the local log. The caller only
+      // sees a fixed code, so a staging failure cannot disclose a directory.
+      if (!(error instanceof attachment.AttachmentError)) {
+        this.log('warn', 'attachment staging failed:', error && error.message);
+        return { __failed: true, retcode: RETCODE.internal,
+          wording: 'attachment-internal: attachment staging failed' };
+      }
+      return {
+        __failed: true,
+        retcode: attachmentRetcode(error.code),
+        wording: `attachment-${error.code}: ${error.message}`,
+      };
+    }
+    // Retain by default: once the RPC may have been written, the runtime may
+    // still be uploading even if the composer already looks empty. Only a
+    // definite pre-commit answer clears the snapshot immediately.
+    const lifecycle = { retain: true };
+    try {
+      return await this.dispatchAttachment(target, staged, lifecycle);
+    } finally {
+      const cleanup = () => attachment.remove(staged, this.log);
+      if (!lifecycle.retain) cleanup();
+      else {
+        const retention = Number(this.attachmentRetentionMs);
+        const delay = Number.isSafeInteger(retention) && retention >= 0
+          ? retention : ATTACHMENT_RETENTION_MS;
+        const timer = setTimeout(cleanup, delay);
+        if (timer.unref) timer.unref();
+      }
+    }
+  }
+
+  async dispatchAttachment(target, staged, lifecycle) {
+    if (this.bridge.connected === false) {
+      lifecycle.retain = false;
+      return { __failed: true, retcode: RETCODE.internal, wording: 'bridge disconnected before dispatch' };
+    }
+    const observer = new Observation(target, this.self);
+    // Same rule as the composer path: only an exclusive writer registers an
+    // uncertainty digest; a shared writer has no single-candidate evidence.
+    const exclusive = this.exclusiveWriter === true;
+    const key = exclusive ? attachmentEvidence(target, staged) : null;
+    const fresh = exclusive && !this.ids.uncertain.has(key) ? [key] : [];
+    const pending = exclusive && fresh.length === 0;
+    if (fresh.length && this.ids.uncertain.size + fresh.length > ID_TABLE_SIZE) {
+      lifecycle.retain = false;
+      return { __failed: true, retcode: RETCODE.rateLimited, wording: 'unresolved send limit reached' };
+    }
+    for (const item of fresh) {
+      this.ids.uncertain.add(item);
+      this.ids.details.set(item, [Date.now(), 'in-flight']);
+    }
+    if (fresh.length) this.ids.save();
+    const clear = () => {
+      if (!fresh.length) return;
+      const details = fresh.map((item) => [item, this.ids.details.get(item)]);
+      for (const item of fresh) {
+        this.ids.uncertain.delete(item);
+        this.ids.details.delete(item);
+      }
+      try {
+        this.ids.save();
+      } catch (error) {
+        for (const [item, detail] of details) {
+          this.ids.uncertain.add(item);
+          this.ids.details.set(item, detail);
+        }
+        throw error;
+      }
+    };
+    const unknown = (reason) => {
+      if (fresh.length) {
+        for (const item of fresh) {
+          const detail = this.ids.details.get(item);
+          if (detail) detail[1] = reason;
+        }
+        try { this.ids.save(); } catch {
+          this.log('warn', 'cannot persist unresolved send reason');
+        }
+      }
+      return {
+        __wording: 'send unconfirmed; do not retry automatically',
+        __data: {
+          message_id: 0,
+          real_id: null,
+          confirmation: 'unconfirmed',
+          reason,
+          chat: target.chat,
+          attachment: { kind: staged.kind, name: staged.name, size: staged.size, md5: staged.md5 },
+        },
+      };
+    };
+    this.observers.add(observer);
+    try {
+      const result = await this.bridge.request('send.attachment', {
+        chat: target.chat,
+        kind: target.chatType,
+        steps: [{
+          type: staged.kind,
+          path: staged.file,
+          name: staged.name,
+          size: staged.size,
+          md5: staged.md5,
+        }],
+      }, SEND_TIMEOUT_MS);
+      if (!result || result.uncertain || (!result.ok && result.boundary)) return unknown('dispatch-unknown');
+      // An ok answer only means the composer accepted the message; a shared
+      // writer, a confirmed readback and even "no unique match" all happen
+      // after a possible submit. Keep the snapshot for those. A negative
+      // answer without a boundary and without any observed self event is the
+      // one shape that proves nothing was committed.
+      lifecycle.retain = !(result.ok === false && !observer.events.size && !observer.invalid);
+      if (result.ok === false) {
+        if (observer.events.size || observer.invalid) return unknown('unexpected-send-event');
+        clear();
+        return { __failed: true, retcode: retcodeFor(result), wording: result.code || 'failed' };
+      }
+      if (!this.exclusiveWriter) return unknown('shared-writer');
+      if (!result.boundary || result.ok !== true) return unknown('missing-evidence');
+      if (pending) return unknown('previous-unconfirmed');
+      await sleep(this.observeMs);
+      const sent = await this.confirmAttachment(observer, target, result.boundary, staged, this.ids);
+      if (!sent) return unknown('no-unique-match');
+      const id = this.ids.shortFor(sent.msgId);
+      clear();
+      return {
+        message_id: id,
+        real_id: sent.msgId,
+        confirmation: 'confirmed',
+        chat: target.chat,
+        attachment: { kind: staged.kind, name: staged.name, size: staged.size, md5: staged.md5 },
+      };
+    } catch {
+      return unknown('dispatch-or-readback-unknown');
+    } finally {
+      this.observers.delete(observer);
+    }
+  }
+
+  async confirmAttachment(observer, target, boundary, staged, ids) {
+    if (!Number.isSafeInteger(boundary?.seq) || !Number.isSafeInteger(boundary.at)) return null;
+    const candidates = [...observer.events.values()].filter((event) => event.origin > boundary.seq);
+    if (observer.invalid || candidates.length !== 1) return null;
+    const event = candidates[0];
+    const message = event.message;
+    const stamped = Number.isSafeInteger(event.at);
+    if (stamped && event.at < boundary.at) return null;
+    const earliest = Math.floor(boundary.at / 1000) - (stamped ? 1 : 0);
+    if (event.source !== 'onAddSendMsg' || typeof message.msgId !== 'string'
+        || !/^[1-9]\d*$/.test(message.msgId) || ids.byLong.has(message.msgId)
+        || !Number.isInteger(message.time) || message.time < earliest
+        || message.time > Math.floor(Date.now() / 1000)) return null;
+    if (!attachmentMatches(message.elems || [], staged)) return null;
+    const result = await this.bridge.request('msg.get', { msgId: message.msgId });
+    const stored = result?.message;
+    if (observer.invalid || !result?.ok || !stored || stored.msgId !== message.msgId
+        || Number(stored.msgType) === 5 || stored.senderUid !== this.self.uid
+        || !sameChat(stored, target)
+        || (stored.senderUin && String(stored.senderUin) !== String(this.self.user_id))
+        || stored.time !== message.time
+        || !attachmentMatches(stored.elems || [], staged)
+        || [...observer.events.values()].filter((item) => item.origin > boundary.seq).length !== 1) return null;
+    return stored;
+  }
+
+  async warmGroupRoles(groupId) {
+    try {
+      await this.bridge.request('group.members', { groupId: String(groupId) }, 30000);
+    } catch { /* Missing roles stay unknown. */ }
+  }
+
   async dispatchSteps(target, steps, replyTo, ats, temporary) {
     if (this.bridge.connected === false) {
       return { __failed: true, retcode: RETCODE.internal, wording: 'bridge disconnected before dispatch' };
@@ -831,6 +1650,11 @@ class OneBot extends EventEmitter {
         return { __failed: true, retcode: kind ? RETCODE.unsupported : retcodeFor(result),
           wording: kind ? `${kind}-unsupported: ${code}` : code };
       }
+      // Kisara reads sender.role on replies without querying the directory.
+      // Warm only the group we just sent to. A lookup cannot affect sending.
+      if (result.ok === true && Number(target.chatType) === 2) {
+        void this.warmGroupRoles(target.peerUid);
+      }
       if (!this.exclusiveWriter) return unknown('shared-writer');
       if (!match || !result.boundary || result.ok !== true) return unknown('missing-evidence');
       if (pending) return unknown('previous-unconfirmed');
@@ -875,6 +1699,131 @@ class OneBot extends EventEmitter {
     }
     if (raw.startsWith('file://')) return raw.slice('file://'.length);
     return raw;
+  }
+
+  // file_id and file both name the same opaque token. A caller that fills both
+  // must agree; anything that is not the token shape is refused before the
+  // bridge sees it, so no path or QQ-internal id can be smuggled through.
+  fileToken(params) {
+    const values = [];
+    for (const key of ['file_id', 'file']) {
+      const value = params ? params[key] : undefined;
+      if (value === undefined || value === null || value === '') continue;
+      if (typeof value !== 'string') {
+        return { __failed: true, retcode: RETCODE.badRequest, wording: 'file_id and file must be strings' };
+      }
+      values.push(value);
+    }
+    if (!values.length) {
+      return { __failed: true, retcode: RETCODE.badRequest, wording: 'file_id or file is required' };
+    }
+    if (values.length === 2 && values[0] !== values[1]) {
+      return { __failed: true, retcode: RETCODE.badRequest, wording: 'file_id and file disagree' };
+    }
+    if (!FILE_TOKEN.test(values[0])) {
+      return { __failed: true, retcode: RETCODE.notFound, wording: 'unknown file identifier' };
+    }
+    return { token: values[0] };
+  }
+
+  // id and message_id both name the same forward token. A caller that fills
+  // both must agree; anything that is not the exact token shape is refused
+  // before the bridge sees it, so a resId, XML blob or path cannot be smuggled
+  // through as a forward handle.
+  forwardToken(params) {
+    const values = [];
+    for (const key of ['id', 'message_id']) {
+      const value = params ? params[key] : undefined;
+      if (value === undefined || value === null || value === '') continue;
+      if (typeof value !== 'string') {
+        return { __failed: true, retcode: RETCODE.badRequest, wording: 'id and message_id must be strings' };
+      }
+      values.push(value);
+    }
+    if (!values.length) {
+      return { __failed: true, retcode: RETCODE.badRequest, wording: 'id or message_id is required' };
+    }
+    if (values.length === 2 && values[0] !== values[1]) {
+      return { __failed: true, retcode: RETCODE.badRequest, wording: 'id and message_id disagree' };
+    }
+    if (!FORWARD_TOKEN.test(values[0])) {
+      return { __failed: true, retcode: RETCODE.notFound, wording: 'unknown forward id' };
+    }
+    return { token: values[0] };
+  }
+
+  // Resolve a token through the bridge and verify the cache entry locally:
+  // regular file, no final link, within the size cap, and the exact bytes the
+  // bridge described. The open descriptor is returned so a stream reads the
+  // same inode it checked. Paths never appear in an error.
+  async fetchFile(token, label) {
+    let response;
+    try {
+      response = await this.bridge.request('file.get', { file: token }, FILE_TIMEOUT_MS);
+    } catch (error) {
+      const code = error && error.code;
+      return {
+        __failed: true,
+        retcode: code === 'unknown-method' ? RETCODE.unsupported : RETCODE.internal,
+        wording: `${label}: bridge ${bridgeCode(code)}`,
+      };
+    }
+    if (!response || response.ok !== true) {
+      const code = response && response.code;
+      return { __failed: true, retcode: fileRetcode(code), wording: `${label}: ${bridgeCode(code)}` };
+    }
+    const { file, name, size, md5 } = response;
+    if (typeof file !== 'string' || !path.isAbsolute(file) || file.includes('\0')
+        || path.normalize(file) !== file
+        || !Number.isSafeInteger(size) || size < 0 || size > FILE_MAX_BYTES
+        || typeof md5 !== 'string' || !/^[a-f0-9]{32}$/.test(md5)
+        || typeof name !== 'string' || !name) {
+      return { __failed: true, retcode: RETCODE.internal, wording: `${label}: invalid bridge answer` };
+    }
+    let opened;
+    try {
+      opened = openRegular(file);
+    } catch (error) {
+      if (error.code === 'not-file') {
+        return { __failed: true, retcode: RETCODE.unsupported, wording: `${label}: cache entry is not a regular file` };
+      }
+      if (error.code === 'missing') {
+        return { __failed: true, retcode: RETCODE.internal, wording: `${label}: cache entry is missing` };
+      }
+      return { __failed: true, retcode: RETCODE.internal, wording: `${label}: cache entry is unreadable` };
+    }
+    let keep = false;
+    try {
+      if (opened.stat.size > FILE_MAX_BYTES) {
+        return { __failed: true, retcode: RETCODE.unsupported, wording: `${label}: file exceeds the size limit` };
+      }
+      if (opened.stat.size !== size) {
+        return { __failed: true, retcode: RETCODE.internal, wording: `${label}: cache size mismatch` };
+      }
+      if (digestFd(opened.fd, size) !== md5) {
+        return { __failed: true, retcode: RETCODE.internal, wording: `${label}: cache digest mismatch` };
+      }
+      keep = true;
+      return { fd: opened.fd, file, name, size, md5 };
+    } catch {
+      return { __failed: true, retcode: RETCODE.internal, wording: `${label}: cache entry is unreadable` };
+    } finally {
+      if (!keep) fs.closeSync(opened.fd);
+    }
+  }
+
+  // Decode one already validated SILK buffer and publish the WAV atomically.
+  // The worker owns the untrusted bytes; this side only checks the result's
+  // length against the frame count before it is written.
+  async decodeRecord(dir, token, silk, parsed) {
+    const pcm = await this.recordDecoder.decode(silk);
+    if (pcm.length !== record.expectedPcmBytes(parsed.frames)) {
+      throw Object.assign(new Error('decoded length does not match the SILK frames'),
+        { code: 'invalid-pcm' });
+    }
+    const wav = record.wavFromPcm(pcm);
+    if (!wav) throw Object.assign(new Error('invalid pcm'), { code: 'invalid-pcm' });
+    return this.recordCache.store(dir, token, wav);
   }
 }
 
@@ -928,6 +1877,251 @@ OneBot.prototype.actions = {
     return { yes: false };
   },
 
+  // Inbound original image. `file` is the opaque token from an image segment
+  // (event or get_msg); anything else is refused here and by the registry.
+  async get_image(params) {
+    const file = typeof params.file === 'string' ? params.file.trim() : '';
+    if (!file) {
+      return { __failed: true, retcode: RETCODE.badRequest, wording: 'get_image: file is required' };
+    }
+    if (!/^oicq-image-[0-9a-f]{32}$/.test(file)) {
+      return { __failed: true, retcode: RETCODE.notFound, wording: 'get_image: unknown image identifier' };
+    }
+    let response;
+    try {
+      response = await this.bridge.request('image.get', { file }, IMAGE_TIMEOUT_MS);
+    } catch (error) {
+      const code = error && error.code;
+      return {
+        __failed: true,
+        retcode: code === 'unknown-method' ? RETCODE.unsupported : RETCODE.internal,
+        wording: `get_image: bridge ${code || 'failed'}`,
+      };
+    }
+    if (!response || response.ok === false) {
+      const code = (response && response.code) || 'unknown';
+      const detail = response && response.detail ? ` (${response.detail})` : '';
+      return { __failed: true, retcode: imageRetcode(code), wording: `get_image: ${code}${detail}` };
+    }
+    if (typeof response.file !== 'string' || !path.isAbsolute(response.file)) {
+      return { __failed: true, retcode: RETCODE.internal, wording: 'get_image: invalid bridge answer' };
+    }
+    // The cache is written by the QQ process. If this process cannot read it,
+    // the application cannot either: say it now instead of handing out a path
+    // that fails later.
+    try {
+      const info = fs.statSync(response.file);
+      if (!info.isFile()) throw Object.assign(new Error('not a file'), { code: 'ENOENT' });
+      fs.accessSync(response.file, fs.constants.R_OK);
+    } catch (error) {
+      return {
+        __failed: true,
+        retcode: RETCODE.internal,
+        wording: `get_image: cache file is not readable here (${error.code || 'missing'}); check the shared mount and UID`,
+      };
+    }
+    return { file: response.file };
+  },
+
+  // Shared cache path for a file segment. The path is the one the runtime
+  // registered, never a caller-supplied one; it is returned only after the
+  // entry passed the local checks above.
+  async get_file(params) {
+    const token = this.fileToken(params || {});
+    if (token.__failed) return token;
+    const cached = await this.fetchFile(token.token, 'get_file');
+    if (cached.__failed) return cached;
+    fs.closeSync(cached.fd);
+    return { file: cached.file };
+  },
+
+  // Inbound voice. The only handle is the runtime token. `out_format=silk`
+  // returns the registered file; the default and explicit `wav` decode it to
+  // PCM16 mono 24 kHz. Any other format is refused instead of being mislabeled.
+  async get_record(params) {
+    const raw = params ? params.file : undefined;
+    if (raw === undefined || raw === null || raw === '') {
+      return { __failed: true, retcode: RETCODE.badRequest, wording: 'get_record: file is required' };
+    }
+    if (typeof raw !== 'string') {
+      return { __failed: true, retcode: RETCODE.badRequest, wording: 'get_record: file must be a string' };
+    }
+    const token = raw.trim();
+    if (!record.RECORD_TOKEN.test(token)) {
+      return { __failed: true, retcode: RETCODE.notFound, wording: 'get_record: unknown record identifier' };
+    }
+    let format = 'wav';
+    const requested = params ? params.out_format : undefined;
+    if (requested !== undefined && requested !== null && requested !== '') {
+      if (typeof requested !== 'string') {
+        return { __failed: true, retcode: RETCODE.badRequest, wording: 'get_record: out_format must be a string' };
+      }
+      format = requested.trim().toLowerCase();
+    }
+    if (format !== 'wav' && format !== 'silk') {
+      return {
+        __failed: true,
+        retcode: RETCODE.unsupported,
+        wording: `get_record: ${bridgeCode(format)} format is not supported`,
+      };
+    }
+    let response;
+    try {
+      response = await this.bridge.request('record.get', { file: token }, RECORD_TIMEOUT_MS);
+    } catch (error) {
+      const code = bridgeCode(error && error.code);
+      return {
+        __failed: true,
+        retcode: code === 'unknown-method' ? RETCODE.unsupported : RETCODE.internal,
+        wording: `get_record: bridge ${code}`,
+      };
+    }
+    if (!response || response.ok !== true) {
+      const code = bridgeCode(response && response.code);
+      return { __failed: true, retcode: recordRetcode(code), wording: `get_record: ${code}` };
+    }
+    const { file, size, md5 } = response;
+    // The answer has to describe this token's entry in a records directory and
+    // an actual SILK file. Anything else is a broken runtime answer.
+    if (response.format !== 'silk' || !record.recordPath(file, token)
+        || !Number.isSafeInteger(size) || size <= 0
+        || typeof md5 !== 'string' || !/^[a-f0-9]{32}$/.test(md5)) {
+      return { __failed: true, retcode: RETCODE.internal, wording: 'get_record: invalid bridge answer' };
+    }
+    if (size > record.MAX_RECORD_BYTES) {
+      return { __failed: true, retcode: RETCODE.unsupported, wording: 'get_record: too-large' };
+    }
+    let opened;
+    try {
+      opened = openRegular(file);
+    } catch (error) {
+      if (error.code === 'not-file') {
+        return { __failed: true, retcode: RETCODE.unsupported, wording: 'get_record: cache entry is not a private regular file' };
+      }
+      if (error.code === 'missing') {
+        return { __failed: true, retcode: RETCODE.internal, wording: 'get_record: cache entry is missing' };
+      }
+      return { __failed: true, retcode: RETCODE.internal, wording: 'get_record: cache entry is unreadable' };
+    }
+    let silk;
+    try {
+      if (opened.stat.size !== size) {
+        return { __failed: true, retcode: RETCODE.internal, wording: 'get_record: cache size mismatch' };
+      }
+      if (opened.stat.size > record.MAX_RECORD_BYTES) {
+        return { __failed: true, retcode: RETCODE.unsupported, wording: 'get_record: too-large' };
+      }
+      silk = readFd(opened.fd, size);
+    } catch {
+      return { __failed: true, retcode: RETCODE.internal, wording: 'get_record: cache entry is unreadable' };
+    } finally {
+      fs.closeSync(opened.fd);
+    }
+    if (createHash('md5').update(silk).digest('hex') !== md5) {
+      return { __failed: true, retcode: RETCODE.internal, wording: 'get_record: cache digest mismatch' };
+    }
+    const parsed = record.parseSilk(silk);
+    if (!parsed) {
+      return { __failed: true, retcode: RETCODE.internal, wording: 'get_record: invalid silk' };
+    }
+    if (format === 'silk') return { file };
+    const dir = path.dirname(file);
+    let hit = null;
+    try {
+      hit = this.recordCache.lookup(dir, token);
+    } catch { hit = null; }
+    if (hit) {
+      this.recordCache.touch(hit.file);
+      return { file: hit.file };
+    }
+    let job = this.recordPending.get(token);
+    if (!job) {
+      const pending = this.decodeRecord(dir, token, silk, parsed);
+      job = pending.then(
+        (value) => {
+          if (this.recordPending.get(token) === job) this.recordPending.delete(token);
+          return value;
+        },
+        (error) => {
+          if (this.recordPending.get(token) === job) this.recordPending.delete(token);
+          throw error;
+        },
+      );
+      this.recordPending.set(token, job);
+    }
+    try {
+      return { file: await job };
+    } catch (error) {
+      const code = bridgeCode(error && error.code);
+      this.log('warn', 'get_record decode failed:', code);
+      return { __failed: true, retcode: recordRetcode(code), wording: `get_record: ${code}` };
+    }
+  },
+
+  // NapCat extension: the same file, one frame per chunk. Frames are written
+  // through the transport context (echo, status, backpressure); HTTP has no
+  // such context and answers 1403 instead of pretending to stream.
+  async download_file_stream(params, context) {
+    if (!context || typeof context.stream !== 'function') {
+      return {
+        __failed: true,
+        retcode: RETCODE.unsupported,
+        wording: 'stream-unsupported: download_file_stream requires a WebSocket transport',
+      };
+    }
+    const aborted = typeof context.aborted === 'function' ? context.aborted : () => false;
+    const token = this.fileToken(params || {});
+    if (token.__failed) return token;
+    const chunk = chunkSize((params || {}).chunk_size);
+    if (chunk === null) {
+      return { __failed: true, retcode: RETCODE.badRequest, wording: 'download_file_stream: invalid chunk_size' };
+    }
+    const cached = await this.fetchFile(token.token, 'download_file_stream');
+    if (cached.__failed) return cached;
+    const { fd, size, md5 } = cached;
+    const buffer = Buffer.allocUnsafe(Math.min(chunk, Math.max(1, size)));
+    const hash = createHash('md5');
+    let index = 0;
+    let total = 0;
+    let started = false;
+    try {
+      if ((await context.stream({ type: 'stream', data_type: 'file_info', file_size: size })) === false) return STREAMED;
+      started = true;
+      while (total < size) {
+        if (aborted()) return STREAMED;
+        const read = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - total), total);
+        if (!read) break;
+        hash.update(buffer.subarray(0, read));
+        total += read;
+        const frame = {
+          type: 'stream',
+          data_type: 'file_chunk',
+          index,
+          size: read,
+          data: buffer.subarray(0, read).toString('base64'),
+        };
+        if ((await context.stream(frame)) === false) return STREAMED;
+        index += 1;
+      }
+      if (!aborted() && total === size && hash.digest('hex') === md5) {
+        await context.stream({
+          type: 'response',
+          data_type: 'file_complete',
+          total_chunks: index,
+          total_bytes: total,
+        });
+      }
+    } catch (error) {
+      this.log('warn', 'download_file_stream failed:', error && error.message);
+      if (!started) {
+        return { __failed: true, retcode: RETCODE.internal, wording: 'download_file_stream: cache entry is unreadable' };
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    return STREAMED;
+  },
+
   async get_group_info(params) {
     return lookupGroupData(this, params, false);
   },
@@ -954,18 +2148,40 @@ OneBot.prototype.actions = {
   },
 
   async get_friend_list() {
+    // Same contract as get_login_info: one refresh on a cold start, then an
+    // explicit failure. The friend list must never guess which entry is self.
+    if (this.self.user_id === null) await this.refreshSelf();
+    if (!this.self.user_id) {
+      return { __failed: true, retcode: RETCODE.internal, wording: 'identity unavailable' };
+    }
     const response = await this.bridge.request('friend.list');
     if (!response || response.ok === false || !Array.isArray(response.friends)) {
       return { __failed: true, retcode: RETCODE.internal, wording: 'list unavailable' };
     }
-    const friends = response.friends;
-    return friends
-      .filter((friend) => friend.uin)
-      .map((friend) => ({
-        user_id: toInt(friend.uin),
+    const selfUid = this.self.uid ? String(this.self.uid) : null;
+    const selfUin = String(this.self.user_id);
+    const seen = new Set();
+    const friends = [];
+    for (const friend of response.friends) {
+      if (!friend || typeof friend !== 'object') continue;
+      // An old bridge may include the account itself, under its own uid or
+      // under an alias that only shares the uin.
+      if (selfUid && friend.uid && String(friend.uid) === selfUid) continue;
+      const raw = friend.uin;
+      if (typeof raw !== 'string' && typeof raw !== 'number') continue;
+      const digits = String(raw).trim();
+      if (!/^[1-9]\d*$/.test(digits)) continue;
+      const userId = Number(digits);
+      if (!Number.isSafeInteger(userId) || String(userId) === selfUin) continue;
+      if (seen.has(userId)) continue;
+      seen.add(userId);
+      friends.push({
+        user_id: userId,
         nickname: friend.nickname || '',
         remark: friend.remark || friend.nickname || '',
-      }));
+      });
+    }
+    return friends;
   },
 
   async get_group_member_list(params) {
@@ -1012,9 +2228,37 @@ OneBot.prototype.actions = {
       user_id: toInt(member.uin),
       nickname: member.nick || '',
       card: member.cardName || '',
-      ...(member.role === 'owner' || (ownerUid && member.uid === ownerUid) ? { role: 'owner' } : {}),
+      ...(['owner', 'admin', 'member'].includes(member.role) ? { role: member.role }
+        : ownerUid && member.uid === ownerUid ? { role: 'owner' } : {}),
     }));
     return { __truncated: truncated, members: mapped, expected: expected || null };
+  },
+
+  // Expand one registered forward record. The token is the only handle; the
+  // nested content is projected with the same media sanitizing as an event,
+  // without touching the message id table.
+  async get_forward_msg(params) {
+    const token = this.forwardToken(params || {});
+    if (token.__failed) return token;
+    let response;
+    try {
+      response = await this.bridge.request('forward.get', { id: token.token }, FORWARD_TIMEOUT_MS);
+    } catch (error) {
+      const code = bridgeCode(error && error.code);
+      return {
+        __failed: true,
+        retcode: code === 'unknown-method' ? RETCODE.unsupported : RETCODE.internal,
+        wording: `get_forward_msg: bridge ${code}`,
+      };
+    }
+    if (!response || response.ok !== true) {
+      const code = bridgeCode(response && response.code);
+      return { __failed: true, retcode: forwardRetcode(code), wording: `get_forward_msg: ${code}` };
+    }
+    if (!Array.isArray(response.messages)) {
+      return { __failed: true, retcode: RETCODE.internal, wording: 'get_forward_msg: invalid bridge answer' };
+    }
+    return { messages: this.forwardMessages(response.messages) };
   },
 
   async get_msg(params) {
@@ -1030,7 +2274,9 @@ OneBot.prototype.actions = {
     }
     const message = response.message;
     const event = this.toMessageEvent(message);
+    const target = await this.privateTarget(message);
     return {
+      ...(target !== undefined ? { target_id: target } : {}),
       message_id: event.message_id,
       real_id: event.message_id,
       raw_message_id: String(message.msgId),

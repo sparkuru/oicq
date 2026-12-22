@@ -79,3 +79,88 @@ PATH="$PWD/.venv/bin:$PATH" node run.js --shared
 默认假桥每轮还要求 `PASS recall` 和 `PASS directory`。标准 Adapter 收到一条模拟群撤回，核对原作者和操作人不同，再调用群详情、成员列表及单成员详情，校验容量和群主。真实群查询另在实验前端核实，未触发真实管理撤回。
 
 独立 PNG 在 QQ 无法读取的路径返回 file missing，显式指定共享 TMPDIR 后对端可见。图片重编码后保留 UNKNOWN。
+
+## P18-B 私聊媒体归档验收
+
+`kisara-setu.py` 在安装了 Kisara 的隔离容器中处理一条已收到的私聊指令。用指定测试好友引用普通文件或合并转发并发送“直接保存”。图片应放入合并转发。记录被测端指令事件的数字 `message_id`，不要使用对端 ID、被引用的消息 ID 或转发标识。请在转发缓存失效前完成对照。
+
+将本目录和 oicq 媒体缓存只读挂载到实验容器。缓存与 OneBot 前端使用相同绝对路径。使用内部网络、独立可写的临时目录和只读令牌文件 `/run/secrets/onebot_token`。容器内需设置 `ONEBOT_WS_URL`、`PROBE_ACCOUNT`（被测号）、`PROBE_USER`（指定好友）、`PROBE_MESSAGE_ID`（指令 ID）、`PROBE_CACHE_ROOT`（缓存根）。保持常驻应用的应答许可关闭。
+
+在本目录中运行以下两条命令，对照原版和应用侧适配版。
+
+```bash
+python -B kisara-setu.py
+python -B kisara-setu.py --adapted
+```
+
+脚本通过只读 OneBot 动作取回消息和媒体。它调用 Kisara 的事件转换、授权、引用解析、归档业务和文件保存器，在内存中收集反馈。每次使用独立的临时状态与归档目录，退出后自动清理。检查 JSON 中的文件数量、扩展名、大小和 SHA-256 是否与测试源一致。失败或部分成功会返回非零退出码，已保存文件仍列在摘要里。脚本不验证真实回复送达、跨重启恢复或定时任务。
+
+适配方式是在构建 `Setu` 时传入 `processor=OicqSetuProcessor(config)`，将 `config.local_media_root` 设为实际缓存根。处理器校验标识、路径、文件类型和大小，把打开的二进制流交给原有 `SetuFileSaver`。只在实验进程中注入。运行 `python -B setu-reader-test.py` 可离线验证读取边界。
+
+## P14 私聊回归
+
+从本机私有说明设置 PROBE_ACCOUNT、PROBE_USER、PROBE_GROUP，在仓库根目录执行
+`python3 experiments/onebot-interop/kisara-private.py --send`。
+省略 --send 只核验身份、关系和成员。脚本检查本机限定范围，复用容器凭据，按对端新增历史逐条检查 ping、help、roll 和 eat。每项只发一次，收到回复后继续观察至少三秒。异常退出后先查历史，不直接重跑。
+
+仅在确认对端不会自动应答塔罗结果时追加 --include-tarot。当前生产对端会将 Tarot 开头的正文解析为新命令，返回用法提示，故默认排除。图片计数不证明解码成功。完整矩阵见 [Kisara 兼容性](../../bot/kisara-compat.md)。
+
+### P14 群聊窗口
+
+沿用上述三个环境变量，在本机执行
+`python3 experiments/onebot-interop/kisara-private.py --send --group`。
+脚本先停隔离应用，临时复用原镜像和状态，仅允许指定好友和测试群，核验应用无公开命令、管理员和新闻推送，确认对端群应答关闭。该窗口内指定好友原有私聊权限仍有效。测试期间不要并行操作同一应用或向测试群发其他消息。
+
+对端发送真实 @ 加 /ping，再引用收到的 pong 发送 /help。分别检查对端历史和本端事件、get_msg，引用源须为机器人在该群发送的 pong。对端先核验测试好友仍为管理员。本端不提前查成员，引用事件须带 admin，随后核对本端成员详情。未执行撤回或修改权限。结束时停止临时实例并恢复原服务。若宿主机异常中断，先核对临时实例 oicq-kisara-probe 已退出，再执行 `bot/deploy/stack kisara start`。历史不明时不要补发。
+
+### P14-R 跨重启群引用
+
+沿用上述三个环境变量，用私有临时目录保存两阶段共享状态，并由操作者在两次命令之间重启隔离 QQ：
+
+```sh
+state_dir=$(mktemp -d)
+python3 experiments/onebot-interop/restart-quote.py --before --send --state "$state_dir/state.json"
+# 此处由操作者重启隔离 QQ
+python3 experiments/onebot-interop/restart-quote.py --after --send --state "$state_dir/state.json"
+```
+
+before 在单群临时窗口由对端真实 @ `/ping`，核对群历史仅新增一次 `pong` 以及本端事件、`get_msg`。after 先核对身份、隔离范围及本端两名成员角色，并在输出 `READY` 接收事件前完成预查，再确认群历史末尾仍为 before 两条且摘要一致，才由对端引用此前 `pong` 发送 `/help`；要求本端事件唯一 `reply`、`get_msg` 为同群自发 `pong`，对端历史一次多行回复。状态文件仅保存加盐摘要和时间，使用同目录独占锁与原子替换；pending 状态拒绝重跑，六小时后过期。任一阶段失败、历史不明或旧快照缺少匹配信息时均不得重发，先人工核对群历史与临时实例。真机结果与限制见 [Kisara 兼容性](../../bot/kisara-compat.md)。
+
+### 引用撤回与群媒体补验
+
+同一脚本支持以下独立模式，仅在本机授权范围内运行。
+
+|参数|操作与判据|
+|---|---|
+|`--send --group --recall`|对端发送本轮随机标记，隔离 OneBot 主动引用并 @ 对端。对端核对新增历史、方向、正文、引用和唯一提及后，才引用这条新回复执行 /recall。检查真实 group_recall 的目标、作者和操作人，不接受外部指定的撤回 ID。|
+|`--send --group --media`|依次发送 /chat 早啊 和 /tarot spread，按隔离词库与当日选牌核对文本、段序、解码像素和牌序。|
+|`--verify-media`|不发消息，不替换服务。只核验指定群最后两条恰好是当日牌阵命令及其回复时的媒体。历史已变化时停止。|
+
+本机对端应用用户无法读取 QQ 图片目录。图片比对单独以文件属主 UID/GID 1000 读取对端容器已有的只读挂载，路径仅经标准输入传递。每张须与对应原图同尺寸，在整组中唯一最接近，归一化 RGBA 均方根误差低于 0.03。历史已收到而解码失败时只做只读核验，不重复发牌。
+
+### P14 新闻取稿与投递
+
+使用上述本机 PROBE_ACCOUNT、PROBE_USER、PROBE_GROUP 和隔离实例。三种测试均先核验两端身份、好友关系和测试群成员。先运行一次取稿，再按需选择下表操作。
+
+```bash
+bot/deploy/stack kisara run --rm --no-deps news-cache
+```
+
+|命令|影响与判据|
+|---|---|
+|`python3 experiments/onebot-interop/kisara-news.py --send`|只向指定好友定时私聊一次。使用隔离容器内原版 OneBot 适配器的单次连接与定时循环，选择至少 6 秒后的下一整分。验证 SQLite 记账、新进程跳过已记账任务、对端历史只新增一条机器人简报、正文和解码 RGBA 一致。|
+|`python3 experiments/onebot-interop/kisara-news.py --verify`|不发送。从持久记录和对端最近 30 条私聊复核当日唯一简报。若当天另有手动私聊简报，不能据此区分来源。|
+|`python3 experiments/onebot-interop/kisara-news.py --send --group`|临时启用上文单群窗口，由对端发送 /news，核验一次回复及图文，退出恢复原服务。|
+
+私聊探针在隔离 state/p14-news 保存独立 SQLite 和按日 .started 标记。标记先于连接创建，遇到断线、超时或写库失败也不自动重发。不要删除标记重试。发信使用原版调度器，测试程序限定连接次数并提供与应用相同格式的消息工厂。去重复核使用无网络传输的新调度器进程，未测试生产断线自动重连。图片复核沿用只读 QQ 挂载的媒体属主。不要让生产与隔离调度器同时向同一订阅目标推送。
+
+### P14-N 新闻投递边界离线回归
+
+```bash
+docker exec -i kisara-oicq-local-kisara-1 python -B - \
+  < experiments/onebot-interop/news-boundaries.py
+```
+
+仅模拟，不连接 QQ 或网络。真实 `_run_daily_news` 与真实 `NewsDeliveryStore` 在临时目录 SQLite 上运行；时钟和 `asyncio.sleep` 由测试替换，`_request` 为假实现，WebSocket 保持未连接，配置与目标均为合成值。
+
+Master 已在隔离镜像验证，25 项断言通过：同日成功记账后，新适配器和新 store 实例重连跳过；跨日只发当天，未投递的历史日期不补发。发送结果未知且未记账时，重连会以相同 payload 再发一次，同一连接内经过 `retry_seconds` 也会重发，重复提交风险已复现，未修复。未开启常驻推送。

@@ -31,6 +31,11 @@
 const path = require('node:path');
 
 const IDENTITY_VERSION = 2;
+const ROLE_TTL_MS = 60_000;
+
+function memberEntries(rows) {
+  return rows instanceof Map ? rows.entries() : Object.entries(rows);
+}
 const DEFAULT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 // A pending entry is offered to the backfill loop again after this long; keeps
 // one unreachable stranger from burning a request every tick.
@@ -156,10 +161,21 @@ function createIdentityDirectory(options = {}) {
   let selfRecord = null;
   // "kind:value" → { kind, value, at, tries }
   const pending = new Map();
+  // Run-scoped buddy diagnostics: counts only, never a uid, uin or name.
+  // Restored entries are deliberately not counted; this is "this launch".
+  const buddySeen = new Set();
+  const buddyCategory9 = new Set();
   let dirty = false;
 
   function alive(entry) {
     return entry && now() - entry.at <= ttlMs;
+  }
+
+  // Friendship has its own clock: a record kept alive by group membership (or
+  // refreshed by a profile event) must not come back as a friend after the
+  // buddy evidence itself has expired.
+  function friendAlive(entry) {
+    return Boolean(entry && entry.friend && entry.friendAt && now() - entry.friendAt <= ttlMs);
   }
 
   function touch() {
@@ -178,6 +194,9 @@ function createIdentityDirectory(options = {}) {
         cardName: null,
         chatType: null,
         friend: false,
+        // When the buddy list last carried this uid. Kept apart from `at`:
+        // profile or group traffic must not resurrect an expired friendship.
+        friendAt: null,
         sources: new Set(),
         at: now(),
       };
@@ -317,39 +336,83 @@ function createIdentityDirectory(options = {}) {
     return count;
   }
 
+  function markFriend(uid, source) {
+    const entry = person(uid);
+    if (!entry) return null;
+    // A repeated list event is fresh evidence: renew the entry so a friend
+    // does not expire while the buddy list still contains it.
+    entry.friend = true;
+    entry.friendAt = now();
+    entry.at = now();
+    entry.sources.add(remember(source));
+    // A buddy row carries no uin or nick: ask the profile backfill until both
+    // are known, then stop carrying a stale request for it.
+    if (entry.uin && entry.displayName) clearPending('uid', entry.uid);
+    else queuePending('uid', entry.uid);
+    return entry;
+  }
+
+  function buddyUid(value) {
+    if (typeof value === 'string') return text(value);
+    if (!value || typeof value !== 'object') return null;
+    return firstText(value.uid, value.uidStr, value.buddyUid);
+  }
+
   function observeBuddyList(payload, source = 'buddy') {
     // The real event is a category tree: `buddyCategory[i].buddyUids[]` carries
     // uids only, no uin and no nick. They are queued for the profile backfill;
     // the flat shapes below are the reply-shaped variants.
+    //
+    // Every category is friend evidence. categoryId is a UI bucket, not an
+    // identity: the account appears as a buddy too, but real friends can sit in
+    // the same bucket. Self is filtered by uid/uin when the list is read
+    // (friends()), which also covers a self record that arrives later.
+    const seen = new Set();
+    const note = (uid, categoryId) => {
+      const key = text(uid);
+      if (!key) return false;
+      buddySeen.add(key);
+      // Category tracking is independent of the per-event duplicate guard: a
+      // uid listed in two categories still belongs to category 9 if one of
+      // them is 9.
+      if (Number(categoryId) === 9) buddyCategory9.add(key);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    };
     const categories = listOf(payload, ['buddyCategory', 'buddyCategories']);
-    let count = 0;
     for (const category of categories) {
       if (!category || !Array.isArray(category.buddyUids)) continue;
-      // categoryId 9 is the account itself (the client lists "self" as a buddy
-      // group); it must not end up in get_friend_list.
-      const isSelf = Number(category.categoryId) === 9;
-      for (const uid of category.buddyUids) {
-        if (!uid) continue;
-        const entry = person(uid);
-        if (entry && !isSelf) entry.friend = true;
-        queuePending('uid', uid);
-        count += 1;
+      for (const value of category.buddyUids) {
+        const uid = buddyUid(value);
+        if (!note(uid, category.categoryId)) continue;
+        markFriend(uid, source);
       }
     }
     const list = listOf(payload, ['buddyList', 'buddyListResponse', 'data', 'list', 'changedList']);
     for (const item of list) {
       if (!item) continue;
-      if (observePerson({
+      if (typeof item === 'string') {
+        if (!note(item, null)) continue;
+        markFriend(item, source);
+        continue;
+      }
+      const entry = observePerson({
         uid: item.uid || item.buddyUid,
         uin: item.uin || item.buddyUin,
         nick: item.nick,
         remark: item.remark,
         peerName: item.name,
         chatType: 1,
-      }, source)) count += 1;
+      }, source);
+      if (!entry) continue;
+      markFriend(entry.uid, source);
+      note(entry.uid, item.categoryId);
     }
-    if (count) dirty = true;
-    return count;
+    if (seen.size) dirty = true;
+    // Absence from a later list is not a deletion event: friend evidence only
+    // expires with its TTL (or is renewed by the next list that carries it).
+    return seen.size;
   }
 
   function observeGroupList(payload, source = 'group-list') {
@@ -380,8 +443,31 @@ function createIdentityDirectory(options = {}) {
     return bucket || null;
   }
 
-  // `onMemberListChange`: one page of a member-list scene. Uids only; the uin
-  // and the nickname have to come from a profile observation.
+  // 3.2.18 supplies a Map keyed by UID. Roles belong to one group and
+  // one live observation, never to the account profile or disk snapshot.
+  function observeRole(row, uid, value) {
+    delete row.role;
+    const uin = uinOf(value.uin);
+    if (value.uid !== uid || !uin || !/^[1-9]\d*$/.test(uin) || value.isDelete) return;
+    const role = value.role === 2 ? 'member' : value.role === 3 ? 'admin'
+      : value.role === 4 ? 'owner' : null;
+    if (role) row.role = { role, uin, expires: now() + ROLE_TTL_MS };
+  }
+
+  function memberRole(groupId, uid, uin) {
+    const evidence = memberBucket(groupId)?.members.get(uid)?.role;
+    if (!evidence || evidence.expires <= now() || evidence.uin !== text(uin)
+        || lookup(uid)?.uin !== evidence.uin || byUin.get(evidence.uin) !== uid) return null;
+    const owner = lookupGroup(groupId)?.ownerUid;
+    if ((evidence.role === 'owner') !== (owner === uid)) return null;
+    return { ...evidence, groupId: text(groupId), uid };
+  }
+
+  function hasFreshMemberPage(groupId) {
+    return memberBucket(groupId)?.pageExpires > now();
+  }
+
+  // A page can be UID-only or include a Map of full member profiles.
   function observeMemberList(payload, source = 'member-list') {
     const info = payload && payload.info && typeof payload.info === 'object' ? payload.info : payload;
     if (!info || typeof info !== 'object') return 0;
@@ -408,7 +494,7 @@ function createIdentityDirectory(options = {}) {
     }
     // `infos` sometimes carries the member rows (card name, uin) inline.
     const infos = info.infos && typeof info.infos === 'object' ? info.infos : {};
-    for (const [uid, value] of Object.entries(infos)) {
+    for (const [uid, value] of memberEntries(infos)) {
       if (!value || typeof value !== 'object') continue;
       observePerson({
         uid,
@@ -419,9 +505,23 @@ function createIdentityDirectory(options = {}) {
       }, source);
       const row = bucket.members.get(uid);
       const card = firstText(value.cardName, value.memberName);
-      if (row && card) row.cardName = card;
+      if (row) {
+        if (card) row.cardName = card;
+        observeRole(row, uid, value);
+      }
     }
-    if (info.hasNext === false) bucket.complete = true;
+    if (info.hasNext === false) {
+      bucket.complete = true;
+      if (count && (infos instanceof Map ? infos.size : Object.keys(infos).length)) {
+        bucket.pageExpires = now() + ROLE_TTL_MS;
+      } else {
+        delete bucket.pageExpires;
+      }
+      const current = new Set(ids.map(item => item && uidOf(item)));
+      for (const [uid, row] of bucket.members) {
+        if (!current.has(uid)) delete row.role;
+      }
+    }
     bucket.at = now();
     observeGroup({ groupId, groupName: info.groupName }, source);
     dirty = true;
@@ -438,7 +538,7 @@ function createIdentityDirectory(options = {}) {
     const bucket = memberBucket(groupId, true);
     const members = info.members && typeof info.members === 'object' ? info.members : {};
     let count = 0;
-    for (const [uid, value] of Object.entries(members)) {
+    for (const [uid, value] of memberEntries(members)) {
       if (!value || typeof value !== 'object') continue;
       const card = firstText(value.cardName, value.memberName);
       observePerson({
@@ -448,9 +548,10 @@ function createIdentityDirectory(options = {}) {
         peerName: value.nick || value.nickName,
         chatType: 1,
       }, source);
-      if (card) {
+      if (card || bucket.members.has(uid)) {
         const row = bucket.members.get(uid) || { index: null, cardName: null, at: now() };
-        row.cardName = card;
+        if (card) row.cardName = card;
+        observeRole(row, uid, value);
         row.at = now();
         bucket.members.set(uid, row);
       }
@@ -490,6 +591,24 @@ function createIdentityDirectory(options = {}) {
       uin: selfRecord.uin || (entry ? entry.uin : null),
       nickName: selfRecord.nickName || (entry ? entry.displayName : null),
     };
+  }
+
+  function selfUin() {
+    if (!selfRecord) return null;
+    return selfRecord.uin || (people.get(selfRecord.uid)?.uin ?? null);
+  }
+
+  // Self is an exact identity, never a category number. Matching both uid and
+  // uin also covers an alias record that only shares the account's uin. An
+  // unknown self matches nothing: the buddy list is friend evidence, and a
+  // guess would drop real friends.
+  function isSelf(uid) {
+    const key = text(uid);
+    if (!selfRecord || !key) return false;
+    if (key === selfRecord.uid) return true;
+    const uin = people.get(key)?.uin;
+    const own = selfUin();
+    return Boolean(uin && own && uin === own);
   }
 
   function lookup(uid) {
@@ -699,9 +818,11 @@ function createIdentityDirectory(options = {}) {
     for (const uid of memberUids(groupId)) {
       const entry = lookup(uid);
       const row = bucket.members.get(uid);
+      const role = memberRole(groupId, uid, entry?.uin)?.role
+        || (!row?.role && group?.ownerUid === uid ? 'owner' : null);
       members.push({
         uid,
-        ...(group && group.ownerUid === uid ? { role: 'owner' } : {}),
+        ...(role ? { role } : {}),
         uin: entry ? entry.uin : null,
         nick: entry ? entry.displayName : null,
         cardName: row ? row.cardName : (entry ? entry.cardName : null),
@@ -745,7 +866,11 @@ function createIdentityDirectory(options = {}) {
   function friends() {
     const out = [];
     for (const entry of people.values()) {
-      if (!alive(entry) || !entry.friend) continue;
+      if (!alive(entry) || !friendAlive(entry)) continue;
+      // The buddy list is the only friend evidence, and it also carries the
+      // account itself. Filter by identity at read time so a self record that
+      // arrives later still wins; an unknown self filters nothing.
+      if (isSelf(entry.uid)) continue;
       out.push({ uid: entry.uid, uin: entry.uin, nickname: entry.displayName, remark: null });
     }
     return out;
@@ -798,6 +923,21 @@ function createIdentityDirectory(options = {}) {
     return removed;
   }
 
+  function buddySummary() {
+    const uids = [...buddySeen];
+    const category9 = [...buddyCategory9];
+    return {
+      uids: uids.length,
+      category9: category9.length,
+      // Counted only against a known self: without it no uid can be proven
+      // non-self. summary() already exposes selfUid/selfUin, so 0 is not a
+      // claim that the whole category is the account.
+      category9NonSelf: selfRecord ? category9.filter((uid) => !isSelf(uid)).length : 0,
+      // No uid → uin mapping yet (or the entry has expired).
+      unmapped: uids.filter((uid) => !lookup(uid)?.uin).length,
+    };
+  }
+
   function summary() {
     let members = 0;
     for (const bucket of membership.values()) members += bucket.members.size;
@@ -810,6 +950,7 @@ function createIdentityDirectory(options = {}) {
       selfUid: selfRecord ? selfRecord.uid : null,
       selfUin: selfRecord ? selfRecord.uin : null,
       ttlMs,
+      buddy: buddySummary(),
     };
   }
 
@@ -870,6 +1011,8 @@ function createIdentityDirectory(options = {}) {
         cardName: text(entry.cardName),
         chatType: entry.chatType === undefined ? null : entry.chatType,
         friend: Boolean(entry.friend),
+        // Old snapshots only have `at`: treat it as the last buddy evidence.
+        friendAt: Number(entry.friendAt) || (entry.friend ? Number(entry.at) || now() : null),
         sources: new Set(Array.isArray(entry.sources) ? entry.sources : []),
         at: Number(entry.at) || now(),
       };
@@ -950,6 +1093,8 @@ function createIdentityDirectory(options = {}) {
     lookup,
     lookupGroup,
     memberUids,
+    memberRole,
+    hasFreshMemberPage,
     friends,
     groupOf,
     groupMembers,

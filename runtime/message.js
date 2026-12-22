@@ -36,8 +36,10 @@
 // Everything non-zero is treated as a mention; atType 1 (全体成员) is unverified.
 
 const CHAT_TYPE = Object.freeze({ PRIVATE: 1, GROUP: 2 });
-// sendType 1 = this account sent it, 2 = received. Anything else is unknown and
-// is passed through as the raw number.
+// sendType is passed through as the raw number and is NOT a direction signal:
+// in a sample of 101 inbound images from other accounts every value was 0,
+// while this account's own messages carried 1 and 2. Direction is decided by
+// comparing senderUid with the account's own uid.
 const SEND_TYPE = Object.freeze({ SELF: 1, OTHER: 2 });
 
 const ELEMENT_KIND = Object.freeze({
@@ -60,6 +62,62 @@ const ELEMENT_KIND = Object.freeze({
 // a client-side system line (recall notice, group notice, join/leave, …); the
 // message model keeps it for logging, the transport drops it.
 const HIDDEN_KINDS = Object.freeze(['grayTip']);
+
+// Inbound JSON/Ark cards (P19-A). `bytesData` is the original JSON string, not
+// a parsed object: re-serialising it would round big integers and reorder
+// keys. Only a valid non-array JSON object is exposed, and only while it fits
+// these byte bounds. The per-element bound is what a real card needs; the
+// message bound keeps several cards from filling the 4 MiB bridge line (the
+// JSON is repeated in the segment array and, escaped, in raw_message).
+const ARK_JSON_MAX_BYTES = 64 * 1024;
+const ARK_JSON_TOTAL_BYTES = 256 * 1024;
+// Summary fields are only a display convenience: jsonData already carries the
+// whole card. Cap each one so a valid card cannot double its size in the
+// persisted/event model through app/prompt/title/desc.
+const ARK_SUMMARY_CHARS = 256;
+
+// Truncate by code point, never by UTF-16 unit: a surrogate pair is kept or
+// dropped as a whole, so the result is always a well-formed string.
+function cappedString(value, max = ARK_SUMMARY_CHARS) {
+  const text = nonEmptyString(value);
+  if (text === null) return null;
+  let count = 0;
+  let end = 0;
+  for (const char of text) {
+    if (count >= max) break;
+    count += 1;
+    end += char.length;
+  }
+  return text.slice(0, end);
+}
+
+function clearArkSummary(item) {
+  // Only fields the element already carries: a forward projection never had a
+  // summary, and clearing must not invent one (or touch anything else).
+  for (const field of ['app', 'prompt', 'title', 'desc']) {
+    if (Object.prototype.hasOwnProperty.call(item, field)) item[field] = null;
+  }
+}
+
+// Keep whole cards in arrival order until the message budget is spent. A card
+// that does not fit is reduced to the bare element: jsonData and the summary
+// that would duplicate it are cleared, so the persistence/event budget cannot
+// be bypassed through a field the JSON was rejected from.
+function limitArkJson(elems, budget = ARK_JSON_TOTAL_BYTES) {
+  const list = Array.isArray(elems) ? elems : [];
+  let used = 0;
+  for (const item of list) {
+    if (!item || typeof item.jsonData !== 'string') continue;
+    const bytes = Buffer.byteLength(item.jsonData, 'utf8');
+    if (used + bytes > budget) {
+      delete item.jsonData;
+      if (item.type === 'ark') clearArkSummary(item);
+      continue;
+    }
+    used += bytes;
+  }
+  return list;
+}
 
 function firstString(...values) {
   for (const value of values) {
@@ -106,6 +164,16 @@ function elementFromText(text) {
   };
 }
 
+// Duration is seconds. A pttElement carries it in `duration` (integer
+// seconds); video and other media use `fileTime`. Negative or fractional input
+// is clamped to a non-negative integer so a segment never carries a bogus
+// duration.
+function durationSeconds(...values) {
+  const number = firstNumber(...values);
+  if (number === null || !Number.isFinite(number)) return null;
+  return Math.max(0, Math.trunc(number));
+}
+
 function mediaFields(media) {
   if (!media || typeof media !== 'object') return {};
   return {
@@ -114,26 +182,40 @@ function mediaFields(media) {
     size: firstNumber(media.fileSize),
     width: firstNumber(media.picWidth, media.thumbWidth),
     height: firstNumber(media.picHeight, media.thumbHeight),
-    md5: nonEmptyString(media.md5HexStr) || nonEmptyString(media.videoMd5),
-    duration: firstNumber(media.fileTime),
+    // fileMd5 is the whole-file digest; file10MMd5 is only the first 10 MB and
+    // must never be treated as the file's identity.
+    md5: nonEmptyString(media.md5HexStr) || nonEmptyString(media.videoMd5)
+      || nonEmptyString(media.fileMd5),
+    duration: durationSeconds(media.duration, media.fileTime),
   };
 }
 
 function arkFields(ark) {
   if (!ark || typeof ark !== 'object') return {};
+  const source = typeof ark.bytesData === 'string' ? ark.bytesData : null;
+  // Check the byte budget before parsing. A card that cannot be exposed must
+  // not leave a 70 kB prompt behind in the persisted/event model.
+  if (source === null || Buffer.byteLength(source, 'utf8') > ARK_JSON_MAX_BYTES) {
+    return { app: null, prompt: null, title: null, desc: null };
+  }
   let data = null;
   try {
-    data = typeof ark.bytesData === 'string' ? JSON.parse(ark.bytesData) : null;
+    data = JSON.parse(source);
   } catch {
     data = null;
   }
-  if (!data) return { app: null, prompt: null, title: null, desc: null };
-  const detail = data.meta && typeof data.meta === 'object' ? Object.values(data.meta)[0] : null;
+  // A JSON object, not an array and not null/scalar. The parsed value is only
+  // used for the display summary; the exposed jsonData stays the raw string.
+  const object = data && typeof data === 'object' && !Array.isArray(data) ? data : null;
+  if (!object) return { app: null, prompt: null, title: null, desc: null };
+  const detail = object.meta && typeof object.meta === 'object'
+    ? Object.values(object.meta)[0] : null;
   return {
-    app: nonEmptyString(data.app),
-    prompt: nonEmptyString(data.prompt),
-    title: nonEmptyString(detail && detail.title),
-    desc: nonEmptyString(detail && detail.desc),
+    app: cappedString(object.app),
+    prompt: cappedString(object.prompt),
+    title: cappedString(detail && detail.title),
+    desc: cappedString(detail && detail.desc),
+    jsonData: source,
   };
 }
 
@@ -145,8 +227,11 @@ function forwardFields(forward) {
   };
   return {
     title: attr('brief'),
-    fileName: attr('m_fileName'),
-    resId: attr('m_resid'),
+    // Real private-chat cards carry the same two values as direct fields and
+    // sometimes leave them out of the XML. Keep the XML as the first source so
+    // an existing capture does not change shape.
+    fileName: attr('m_fileName') || nonEmptyString(forward.fileName),
+    resId: attr('m_resid') || nonEmptyString(forward.resId),
     count: firstNumber(attr('tSum')),
   };
 }
@@ -258,7 +343,7 @@ function normalizeMessage(record, fallback) {
   const base = fallback && typeof fallback === 'object' ? fallback : {};
   const peer = peerOf(raw);
   const elements = Array.isArray(raw.elements) ? raw.elements : [];
-  const elems = elements.map(normalizeElement);
+  const elems = limitArkJson(elements.map(normalizeElement));
   const visible = elems.filter((item) => !item.hidden);
   const text = visible
     .filter((item) => item.type === 'text')
@@ -325,6 +410,10 @@ module.exports = {
   SEND_TYPE,
   ELEMENT_KIND,
   HIDDEN_KINDS,
+  ARK_JSON_MAX_BYTES,
+  ARK_JSON_TOTAL_BYTES,
+  ARK_SUMMARY_CHARS,
+  limitArkJson,
   normalizeElement,
   normalizeMessage,
   normalizeMessages,

@@ -40,6 +40,9 @@ services:
       - ./state:/runtime/state
       - ./cache:/runtime/cache
       - ${TAROT_DIR:?set TAROT_DIR}:/app/tarot-cards:ro
+      # Read-only entry point from this deploy directory; it is not baked
+      # into the image.
+      - ${OICQ_DEPLOY_DIR:?set OICQ_DEPLOY_DIR}/guarded_news.py:/opt/oicq/guarded_news.py:ro
     secrets: [onebot_token]
     entrypoint:
       - /bin/sh
@@ -48,7 +51,35 @@ services:
         ONEBOT_ACCESS_TOKEN="$$(cat /run/secrets/onebot_token)"
         test -n "$$ONEBOT_ACCESS_TOKEN"
         export ONEBOT_ACCESS_TOKEN
-        exec python -m kisara
+        exec python /opt/oicq/guarded_news.py
+
+  # Fetch in a separate container. Only the rendered cache is shared.
+  news-cache:
+    profiles: [news]
+    image: ${KISARA_IMAGE:?set the installed image ID}
+    pull_policy: never
+    user: "${BOT_UID:?set BOT_UID}:${BOT_GID:?set BOT_GID}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    working_dir: /tmp
+    tmpfs: [/tmp]
+    network_mode: bridge
+    volumes:
+      - ./cache:/runtime/cache
+    environment:
+      PYTHONPATH: /app/src
+    entrypoint:
+      - python
+      - -B
+      - -c
+      - |
+        from pathlib import Path
+        from kisara.application.services.daily_news import DailyNews
+        result = DailyNews(cache_dir=Path("/runtime/cache")).get()
+        if result.notice or result.image_path is None:
+            raise SystemExit("No published brief available for today")
+        print("Published brief cached", result.day, len(result.png_bytes()), "bytes")
 
 secrets:
   onebot_token:

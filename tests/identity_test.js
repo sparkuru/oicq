@@ -265,6 +265,36 @@ check('member pages build membership, and coverage waits for profiles', () => {
   assert.ok(Math.abs(coverage.uinRatio - 1 / 3) < 1e-9);
 });
 
+check('live Map roles are scoped to group and account and never survive restart', () => {
+  let stamp = 100;
+  const dir = createIdentityDirectory({ now: () => stamp });
+  const admin = { uid: 'u_MEMBER', uin: '10003', role: 3 };
+  const page = { ...memberPageOne.info, infos: new Map([
+    ['u_MEMBER', admin], ['u_OWNER', { uid: 'u_OWNER', uin: '10001', role: 4 }],
+    ['u_STRANGER', { uid: 'u_STRANGER', uin: '10004', role: 2 }],
+  ]) };
+  dir.observeGroupList(groupListEvent.payload);
+  dir.observeMemberList(page);
+  const role = () => dir.memberRole('30001', admin.uid, admin.uin)?.role;
+  assert.deepStrictEqual(dir.groupMembers('30001').members.map(m => m.role), ['owner', 'admin', 'member']);
+  assert.strictEqual(role(), 'admin');
+  assert.strictEqual(dir.memberRole('30002', admin.uid, admin.uin), null);
+  assert.strictEqual(dir.memberRole('30001', admin.uid, '10004'), null);
+  const restored = createIdentityDirectory({ now: () => stamp });
+  restored.restore(dir.snapshot());
+  assert.strictEqual(restored.hasFreshMemberPage('30001'), false);
+  assert.strictEqual(restored.memberRole('30001', admin.uid, admin.uin), null);
+  for (const change of [{ role: 2 }, { role: 9 }, { role: 4 }, { isDelete: true }, { uid: 'u_OTHER' }]) {
+    dir.observeMemberInfo({ groupCode: '30001', members: new Map([[admin.uid, { ...admin, ...change }]]) });
+    assert.strictEqual(role(), change.role === 2 ? 'member' : undefined);
+  }
+  dir.observeMemberList(page);
+  assert.strictEqual(role(), 'admin');
+  stamp += 60000;
+  assert.strictEqual(dir.hasFreshMemberPage('30001'), false);
+  assert.strictEqual(role(), undefined);
+});
+
 check('member info event fills uin and card name inline', () => {
   const dir = createIdentityDirectory();
   dir.observeMemberInfo({
@@ -335,6 +365,101 @@ check('snapshot/restore keeps membership and the self record', () => {
   assert.strictEqual(clone.groupMembers('30001').members.length, 3);
   assert.strictEqual(clone.self().uin, '10000');
   assert.strictEqual(clone.resolve({ uin: '10003' }).peerUid, 'u_MEMBER');
+});
+
+check('buddy categories are friend evidence; self is filtered by uid/uin even when it arrives later', () => {
+  const dir = createIdentityDirectory();
+  assert.strictEqual(dir.observeBuddyList({
+    buddyCategory: [
+      { categoryId: 9, buddyUids: ['u_SELF', 'u_FRIEND_A', 'u_FRIEND_A'] },
+      { categoryId: 0, buddyUids: ['u_FRIEND_B'] },
+    ],
+  }), 3, 'duplicate uids count once');
+  // Before self is known no category is treated as self.
+  assert.deepStrictEqual(dir.friends().map((f) => f.uid).sort(), ['u_FRIEND_A', 'u_FRIEND_B', 'u_SELF']);
+  dir.observeProfile({ profiles: {
+    u_SELF: { uid: 'u_SELF', uin: '10000', coreInfo: { nick: '机器人' } },
+    u_FRIEND_A: { uid: 'u_FRIEND_A', uin: '10001', coreInfo: { nick: '甲' } },
+    u_FRIEND_B: { uid: 'u_FRIEND_B', uin: '10002', coreInfo: { nick: '乙' } },
+  } });
+  dir.setSelf({ uid: 'u_SELF', uin: '10000', nickName: '机器人' }, 'global-data');
+  assert.deepStrictEqual(dir.friends().map((f) => f.uid).sort(), ['u_FRIEND_A', 'u_FRIEND_B']);
+});
+
+check('a uid listed in two categories still counts in category 9', () => {
+  const dir = createIdentityDirectory();
+  dir.observeBuddyList({ buddyCategory: [
+    { categoryId: 0, buddyUids: ['u_BOTH'] },
+    { categoryId: 9, buddyUids: ['u_BOTH'] },
+  ] });
+  assert.deepStrictEqual(dir.summary().buddy, { uids: 1, category9: 1, category9NonSelf: 0, unmapped: 1 });
+});
+
+check('flat buddy lists are friends, while recent contacts and group members are not', () => {
+  const dir = createIdentityDirectory();
+  dir.observeRecent(recent.payload);
+  dir.observeMemberList(memberPageOne);
+  assert.deepStrictEqual(dir.friends(), [], 'a recent contact or group member is not a friend');
+  assert.strictEqual(dir.observeBuddyList([
+    { uid: 'u_FLAT', uin: '10040', nick: '扁平好友' },
+    { uid: 'u_FLAT', uin: '10040', nick: '扁平好友' },
+  ]), 1, 'the same uid twice is one friend');
+  assert.deepStrictEqual(dir.friends().map((f) => [f.uid, f.uin, f.nickname]), [['u_FLAT', '10040', '扁平好友']]);
+});
+
+check('self filtering also matches the account uin under another uid', () => {
+  const dir = createIdentityDirectory();
+  dir.observeBuddyList({ buddyCategory: [{ categoryId: 9, buddyUids: ['u_ALIAS', 'u_KEEP'] }] });
+  dir.observeProfile({ profileList: [{ uid: 'u_ALIAS', uin: '10000', nick: '别名' }] });
+  dir.setSelf({ uid: 'u_MAIN', uin: '10000', nickName: '机器人' }, 'global-data');
+  assert.deepStrictEqual(dir.friends().map((f) => f.uid), ['u_KEEP']);
+});
+
+check('friend evidence survives restore, renews on a later list, and expires with the TTL', () => {
+  let clock = 1_000_000;
+  const dir = createIdentityDirectory({ ttlMs: 60_000, now: () => clock });
+  dir.observeBuddyList({ buddyCategory: [{ categoryId: 9, buddyUids: ['u_LATE'] }] });
+  clock += 50_000;
+  dir.observeBuddyList({ buddyCategory: [{ categoryId: 9, buddyUids: ['u_LATE'] }] });
+  // A list that no longer mentions the uid is not a deletion event.
+  dir.observeBuddyList({ buddyCategory: [{ categoryId: 9, buddyUids: ['u_OTHER'] }] });
+  assert.strictEqual(dir.friends().length, 2);
+  clock += 50_000;
+  assert.strictEqual(dir.friends().length, 2, 'the second event renewed u_LATE');
+  const clone = createIdentityDirectory({ ttlMs: 60_000, now: () => clock });
+  clone.restore(JSON.parse(JSON.stringify(dir.snapshot())));
+  assert.strictEqual(clone.friends().length, 2, 'the friend flag survives restore');
+  clock += 61_000;
+  assert.strictEqual(clone.friends().length, 0, 'and expires with the entry');
+  clone.observeProfile({ profiles: { u_LATE: { uid: 'u_LATE', uin: '10050', coreInfo: { nick: '迟到的资料' } } } });
+  assert.ok(clone.lookup('u_LATE'), 'the profile record is alive');
+  assert.strictEqual(clone.friends().length, 0, 'a profile refresh does not resurrect an expired friend');
+});
+
+check('identity summary exposes buddy counts without any uid, uin or name', () => {
+  const dir = createIdentityDirectory();
+  assert.deepStrictEqual(dir.summary().buddy, { uids: 0, category9: 0, category9NonSelf: 0, unmapped: 0 });
+  dir.observeBuddyList({
+    buddyCategory: [
+      { categoryId: 9, buddyUids: ['u_SELF', 'u_X'] },
+      { categoryId: 0, buddyUids: ['u_Y', 'u_Y'] },
+    ],
+  });
+  assert.deepStrictEqual(dir.summary().buddy, { uids: 3, category9: 2, category9NonSelf: 0, unmapped: 3 });
+  dir.observeBuddyList({ buddyCategory: [{ categoryId: 9, buddyUids: ['u_X'] }] });
+  assert.strictEqual(dir.summary().buddy.uids, 3, 'counts are deduplicated across events');
+  dir.observeProfile({ profiles: {
+    u_SELF: { uid: 'u_SELF', uin: '10000' },
+    u_X: { uid: 'u_X', uin: '10001' },
+    u_Y: { uid: 'u_Y', uin: '10002' },
+  } });
+  dir.setSelf({ uid: 'u_SELF', uin: '10000' }, 'global-data');
+  const buddy = dir.summary().buddy;
+  assert.deepStrictEqual(buddy, { uids: 3, category9: 2, category9NonSelf: 1, unmapped: 0 });
+  const json = JSON.stringify(buddy);
+  for (const secret of ['u_SELF', 'u_X', 'u_Y', '10000', '10001', '10002']) {
+    assert.ok(!json.includes(secret), `summary leaked ${secret}`);
+  }
 });
 
 (async () => {

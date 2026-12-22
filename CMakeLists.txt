@@ -34,6 +34,10 @@ add_custom_command(
           ${OICQ_RUNTIME_DIR}/rate-limit.js
           ${OICQ_RUNTIME_DIR}/message.js
           ${OICQ_RUNTIME_DIR}/bot-store.js
+          ${OICQ_RUNTIME_DIR}/image-registry.js
+          ${OICQ_RUNTIME_DIR}/file-registry.js
+          ${OICQ_RUNTIME_DIR}/forward-registry.js
+          ${OICQ_RUNTIME_DIR}/record-registry.js
           ${OICQ_RUNTIME_DIR}/identity.js
           ${OICQ_RUNTIME_DIR}/login-policy.js
           ${OICQ_BUILTIN_SOURCES}
@@ -139,6 +143,14 @@ if(BUILD_TESTING)
              COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/identity_test.js)
     add_test(NAME bot_store_test
              COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/bot_store_test.js)
+    add_test(NAME image_registry_test
+             COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/image_registry_test.js)
+    add_test(NAME file_registry_test
+             COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/file_registry_test.js)
+    add_test(NAME forward_registry_test
+             COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/forward_registry_test.js)
+    add_test(NAME record_registry_test
+             COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/record_registry_test.js)
     add_test(NAME message_test
              COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/message_test.js)
     add_test(NAME rate_limit_test
@@ -154,6 +166,8 @@ if(BUILD_TESTING)
              COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/bot_bridge_test.js)
     add_test(NAME composer_guard_test
              COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/composer_guard_test.js)
+    add_test(NAME attachment_send_test
+             COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/attachment_send_test.js)
     add_test(NAME login_policy_test
              COMMAND ${OICQ_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/login_policy_test.js)
     add_test(NAME onebot_test

@@ -204,6 +204,70 @@ check('send queue and chat lookup knobs keep sane bounds', () => {
   assert.equal(tuned.bot.ui.chatMissTtlMs, 0);
 });
 
+check('inbound image registry is opt-in by roots and every limit is bounded', () => {
+  const defaults = normalize({});
+  assert.deepStrictEqual(defaults.bot.image.roots, []);
+  assert.strictEqual(defaults.bot.image.cacheDir, null);
+  assert.strictEqual(defaults.bot.image.maxEntries, 128);
+  assert.strictEqual(defaults.bot.image.ttlMs, 24 * 60 * 60 * 1000);
+
+  const tuned = normalize({
+    mode: 'bot',
+    bot: {
+      image: {
+        roots: ['/srv/qq/Pic', 'relative', '/srv/qq/Pic'],
+        cacheDir: '/shared/oicq/images',
+        maxBytes: 1024 * 1024,
+        maxEntries: 4,
+        maxTotalBytes: 2 * 1024 * 1024,
+        ttlMs: 0,
+      },
+    },
+  });
+  assert.deepStrictEqual(tuned.bot.image.roots, ['/srv/qq/Pic']);
+  assert.strictEqual(tuned.bot.image.cacheDir, '/shared/oicq/images');
+  assert.strictEqual(tuned.bot.image.maxBytes, 1024 * 1024);
+  assert.strictEqual(tuned.bot.image.maxEntries, 4);
+  assert.strictEqual(tuned.bot.image.maxTotalBytes, 2 * 1024 * 1024);
+  assert.strictEqual(tuned.bot.image.ttlMs, 0, '0 means no time expiry');
+  assert.ok(tuned.__warnings.some((line) => line.includes('bot.image.roots')));
+
+  const bad = normalize({
+    bot: { image: { roots: [42], cacheDir: 'relative', maxEntries: 0, ttlMs: -1 } },
+  });
+  assert.deepStrictEqual(bad.bot.image.roots, []);
+  assert.strictEqual(bad.bot.image.cacheDir, null);
+  assert.strictEqual(bad.bot.image.maxEntries, 128);
+  assert.strictEqual(bad.bot.image.ttlMs, 24 * 60 * 60 * 1000);
+  assert.ok(bad.__warnings.some((line) => line.includes('bot.image.cacheDir')));
+  assert.ok(bad.__warnings.some((line) => line.includes('bot.image.maxEntries')));
+  assert.ok(bad.__warnings.some((line) => line.includes('bot.image.ttlMs')));
+
+  const clamped = normalize({ bot: { image: { maxBytes: 2048, maxTotalBytes: 1 } } });
+  assert.strictEqual(clamped.bot.image.maxTotalBytes, 2048);
+  assert.ok(clamped.__warnings.some((line) => line.includes('bot.image.maxTotalBytes')));
+});
+
+check('inbound voice roots are opt-in and only absolute paths are kept', () => {
+  const defaults = normalize({});
+  assert.deepStrictEqual(defaults.bot.record.roots, []);
+  assert.strictEqual(defaults.bot.record.enabled, true);
+  assert.deepStrictEqual(normalize({ mode: 'bot' }).bot.record.roots, []);
+
+  const tuned = normalize({
+    bot: { record: { roots: ['/srv/qq/nt_data/Ptt', 'relative', '/srv/qq/nt_data/Ptt/'] } },
+  });
+  assert.deepStrictEqual(tuned.bot.record.roots, ['/srv/qq/nt_data/Ptt']);
+  assert.ok(tuned.__warnings.some((line) => line.includes('bot.record.roots')));
+
+  const bad = normalize({ bot: { record: { roots: [42], enabled: 'yes' } } });
+  assert.deepStrictEqual(bad.bot.record.roots, []);
+  assert.strictEqual(bad.bot.record.enabled, true);
+  assert.ok(bad.__warnings.some((line) => line.includes('bot.record.enabled')));
+
+  assert.strictEqual(normalize({ bot: { record: { enabled: false } } }).bot.record.enabled, false);
+});
+
 check('modes are exactly common and bot', () => {
   assert.deepStrictEqual(MODES, ['common', 'bot']);
 });

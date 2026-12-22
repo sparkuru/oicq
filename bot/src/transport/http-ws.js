@@ -9,6 +9,7 @@
 // A wrong token is 401 (HTTP) / close 1008 (WS) — never a silent pass.
 
 const http = require('node:http');
+const { wsStream } = require('./stream.js');
 
 function tokenFromRequest(request, url) {
   const header = request.headers.authorization;
@@ -174,7 +175,10 @@ function attachForwardWebSocket(options) {
         ws.send(JSON.stringify(onebot.fail(1400, 'invalid action frame', payload?.echo)));
         return;
       }
-      const result = await onebot.action(payload.action, payload.params || payload);
+      // A streaming action writes its own frames (echo, backpressure) and
+      // returns STREAMED, so no second response is appended here.
+      const result = await onebot.action(payload.action, payload.params || payload, wsStream(ws, payload.echo));
+      if (result && result.__streamed) return;
       if (payload.echo !== undefined) result.echo = payload.echo;
       try {
         ws.send(JSON.stringify(result));

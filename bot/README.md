@@ -1,5 +1,7 @@
 # oicq OneBot 11 front-end
 
+当前进度、职责边界和下一步验收见 [协议端路线图](roadmap.md)。
+
 现有 Docker 环境的开发和回退见 [部署操作说明](deploy/qq-docker.md)。
 
 QQ 主进程里的 `oicq.so` 只做桥：`runtime/builtin/bot-bridge.js` 在 unix socket 上
@@ -28,7 +30,7 @@ Linux 前端启用持久化时依赖 util-linux 的 `flock`。启动前会锁定
 
 ```bash
 cd bot
-npm install                 # 只有 ws 一个依赖，缺失时 HTTP 仍然可用
+npm ci                      # 安装 WebSocket 和 SILK 解码依赖
 cp config.example.json config.json
 node src/index.js config.json
 ```
@@ -74,9 +76,19 @@ Kisara 保留 KISARA_ENGINE=onebot，设置 ONEBOT_WS_URL、ONEBOT_ACCESS_TOKEN 
 
 `send_msg`、`send_private_msg`、`send_group_msg`、`get_group_list`、`get_friend_list`、
 `get_group_member_list`、`get_msg`、`delete_msg`、`set_group_ban`、`get_login_info`、
-`get_status`、`get_version_info`、`get_group_info`、`get_group_member_info`、`can_send_image`、`can_send_record`。
+`get_status`、`get_version_info`、`get_group_info`、`get_group_member_info`、`can_send_image`、`can_send_record`、`get_record`、`get_image`、`get_forward_msg`。
 
-公开动作 16/38 有实现，其中 10 项受限。群和成员详情从列表查找，仅返回已知字段。已知群上限时返回 max_member_count。同群 ownerUid 与成员 UID 相符时返回 role=owner，缺少证据时省略 role，不能将缺失值当作普通成员或管理员。强制刷新返回 1403，列表未命中返回 1404。字符串发送支持 auto_escape。未知动作、_async 和 _rate_limited 返回失败。无好友/入群请求处理，无反向 HTTP 上报，撤回通知依赖客户端回写。get_msg 依赖缓存，real_id 为 int32 代理，原始十进制串在 raw_message_id。
+另提供两个文件扩展动作 `get_file` 和 `download_file_stream`，不计入下方 OneBot 11 清单。
+
+公开动作 19/38 有实现，其中 13 项受限。群和成员详情从列表查找，仅返回已知字段。已知群上限时返回 max_member_count。同群 ownerUid 与成员 UID 相符时返回 role=owner，缺少证据时省略 role，不能将缺失值当作普通成员或管理员。强制刷新返回 1403，列表未命中返回 1404。字符串发送支持 auto_escape。未知动作、_async 和 _rate_limited 返回失败。无好友/入群请求处理，无反向 HTTP 上报，撤回通知依赖客户端回写。get_msg 依赖缓存，real_id 为 int32 代理，原始十进制串在 raw_message_id。get_image 只读取本实例登记过的入站原图，见下节。
+
+### 好友目录（P16-A）
+
+`get_friend_list` 只登记明确的好友名单证据。`onBuddyListChange` 的分类树（`buddyCategory[].buddyUids[]`）和扁平好友列表都算好友；最近联系人和群成员不算。`categoryId` 只是客户端分组，不能用来判定本人：自身按 UID/UIN 在读取时过滤，所以自身资料后到也会立即生效；自身未知时不做分类猜测，不丢真实好友。好友标记随目录持久化，并在 TTL 内随新的好友名单事件续期，过期后不再返回。当前不根据名单缺失推断删除好友。
+
+OneBot 的 `get_friend_list` 在自身身份未知时先刷新一次；仍未知则明确失败（1500 `identity unavailable`），不返回可能含本人的列表。返回前按本人 UID/QQ 号兜底过滤，丢弃无效编号，并按有效的正整数 `user_id` 去重，保持桥返回顺序。
+
+`identity.summary()`（经 `state` RPC 可读）带一个只读的 `buddy` 计数，不含 UID、QQ 号或昵称：`uids` 是本次启动见过的好友名单去重 UID 总数，`category9` 是其中分类 9 的去重人数，`category9NonSelf` 是已知自身后其中非本人数量（自身未知时为 0，不代表其余都是本人），`unmapped` 是尚无 UID→QQ 号映射（或已过期）的数量。重启后计数从零开始，已持久化的好友仍可通过 `get_friend_list` 返回。
 
 ### NoneBot2 反向 WS
 
@@ -94,7 +106,9 @@ Kisara 保留 KISARA_ENGINE=onebot，设置 ONEBOT_WS_URL、ONEBOT_ACCESS_TOKEN 
 
 ### 群资料与撤回（P12-B）
 
-成员缺少可用 QQ 号时会被过滤。列表不完整或少于已知人数时，响应顶层标注 `truncated: true`。群主身份来自目录快照，权限敏感操作仍需独立核验。部分旧版桥可通过同群列表补查群主。
+成员缺少可用 QQ 号时会被过滤。列表不完整或少于已知人数时，响应顶层标注 `truncated: true`。群主身份可来自目录快照。部分旧版桥可通过同群列表补查群主。
+
+3.2.18 的成员详情支持 member、admin、owner。群消息事件仅在近期成员资料与同群发送人的 UID、QQ 号一致时附带 sender.role，群主还须匹配 ownerUid。角色证据最多缓存 60 秒，不写入磁盘。群发送成功后异步查询该群成员，结果不改变发送确认。首次入站、刷新未完成、资料冲突、超时或重启后可能缺少角色。get_msg 不重建历史权限。短期缓存可能滞后于权限变动，敏感操作仍需独立核验。
 
 群撤回通知分开解析原作者和操作人。操作人无法确认时跳过该通知，后续同消息的完整记录仍可投递。好友撤回不带群号或操作人。未知灰条不作为撤回事件。
 
@@ -103,6 +117,109 @@ Kisara 保留 KISARA_ENGINE=onebot，设置 ONEBOT_WS_URL、ONEBOT_ACCESS_TOKEN 
 Base64 图片在私有子目录下创建。优先使用显式 `TMPDIR`，系统服务默认用 `OICQ_BOT_DIR` 的同级 `run/`，独立启动时回退到系统临时目录。前端和 QQ 必须能以相同路径读取文件。请求完成后清理，RPC 中断时延迟清理。仅删除前端生成的文件。若出现 `empty-image: file missing`，核对双方目录可见性。若出现 `nativeImage empty`，核对输入编码。不要自动重发未确认图片。
 
 3.2.18 上按会话标题匹配，忽略其他会话的消息预览，再核对打开后的联系人标题。标题不符时拒绝输入。其他版本的标题结构仍需复验。
+
+### 入站原图与 get_image（P15）
+
+入站图片段优先暴露本实例登记的标识 `oicq-image-<32 位十六进制>`，不携带 QQ 的 `sourcePath`。事件和 `get_msg` 读同一条 store 记录，所以同一元素的标识相同；多图按元素顺序分别登记，同名文件不会合并。默认 `bot.image.roots` 为空、旧 runtime 或尚未登记时，`image.file` 保留安全的非路径旧标识：先用 `fileId`，其次 `fileName`。旧标识会过滤路径分隔符、盘符、URL scheme、`..`、控制字符和 `oicq-image-` 前缀，不会伪装成登记标识。`get_image` 仍只接受登记标识，旧标识只用于展示或去重，不能取图。
+
+`get_image` 只接受这个标识，返回 QQ 进程写入共享缓存目录的绝对路径。默认缓存是 `<data root>/images`，可用客户端侧配置 `bot.image.cacheDir` 指定。QQ 进程、OneBot 前端和实际读图的应用必须以**相同绝对路径**看到该目录，并有读权限（最简单是同一 UID）。Docker 下把同一卷按同一路径挂进各容器；只共享图片缓存，不要把 QQ profile 整目录交给应用容器。只在前端容器看到路径、应用容器看不到时，读图会失败。`cacheDir` 每实例独立，不要多个实例共用；进程重启会清理本实例遗留的缓存文件。
+
+客户端侧 `<data>/config.json` 的图片配置：
+
+```json
+"bot": {
+  "image": {
+    "enabled": true,
+    "roots": ["/path/to/QQ/nt_data/Pic"],
+    "cacheDir": "/shared/oicq/images",
+    "maxBytes": 16777216,
+    "maxEntries": 128,
+    "maxTotalBytes": 268435456,
+    "ttlMs": 86400000
+  }
+}
+```
+
+`roots` 为空时什么都不登记。来源必须是这些目录内的普通文件；解析 `..` 或符号链接后越界、目录、空文件或超大文件都拒绝。登记时核对 picElement 的 `fileSize`、`md5HexStr`、`picWidth`/`picHeight`；不符（典型是缩略图）返回 `metadata-mismatch`，不把缩略图当原图。条目数、总字节或 TTL 到期后旧标识返回 `expired` 并删除缓存文件；重启后未重新收到的消息也取不到原图。
+
+当已登记的入站原图其 `sourcePath` 位于允许目录内、但文件尚不存在时，`get_image` 会请求内核下载原图：`nodeIKernelMsgService/downloadRichMedia`，参数是单元素数组 `[{ getReq: request }]`。`request` 保留 `msgId`、`chatType`、`peerUid`、`elementId`、`fileModelId: "0"`、`thumbSize: 0`、`downloadType: 1`、`downSourceType: 0`、`downloadSourceType: 0`、`triggerType: 1`、`filePath: ""`。真机 renderer 以 `{ getReq: ... }` 包装调用，裸对象返回 `promiseStatue: fail`；`downloadType: 2` 也未写出文件。这些字段全部取自本实例登记的消息元素，不接受调用方提供。入站方向只由发送者 UID 与实例自身 UID 判定：两者都已知且不相等才算入站，`sendType` 不作依据（实测他人入站图片为 0，本号自发有 1 和 2）。`elementId` 必须是非空字符串或安全整数，否则不请求。越界路径、未知或伪造标识、非入站记录、缺少 `sourcePath` 或有效 `elementId` 的条目都不会发起请求。不打开或切换会话、不发送消息、不访问外部 URL。
+
+下载请求之后以实际文件为准：在默认 15 秒内每 100 毫秒重读，并按原图元数据重新校验；内核调用失败或超时不能绕过校验，只有文件出现且匹配才返回缓存副本。同一标识的并发请求合并为一次下载。等待期间条目若已被淘汰，不再写出缓存副本。超时返回 `timeout`，条目保持可重查，再次 `get_image` 会先看文件、必要时重新请求。缩略图、尺寸或摘要不符仍返回 `metadata-mismatch`，不会以缩略图冒充成功。
+
+失败码与 retcode：`unknown` / `expired` / `not-downloaded` / `missing` → 1404；`denied` / `permission-denied` / `metadata-mismatch` / `too-large` / `unsupported-format` / `invalid` / `disabled` → 1403；`cache-error` / `unreadable` / `timeout` → 1500。返回路径只指向缓存副本，不会出现 QQ 目录。
+
+### 读取入站语音（P19-B）
+
+在 QQ 运行时的 `bot.record.roots` 中填写 QQ 的 `nt_data/Ptt` 绝对目录。默认列表为空。不要把整个账号目录加到图片白名单。重启 QQ 后，使用入站 `record` 段的 `data.file` 标识调用 `get_record`。调用方不能指定 QQ 源路径。
+
+| out_format | 返回文件 |
+| --- | --- |
+| 省略或 `wav` | 24 kHz 单声道 16 位 PCM WAV |
+| `silk` | 原始 SILK，按文件头识别，即使 QQ 文件名以 .amr 结尾 |
+
+响应中的 `data.file` 是缓存文件绝对路径。跨容器使用时，将 `bot.image.cacheDir` 同路径只读挂载给应用，语音使用其 `records` 子目录。单份源文件上限 2 MiB。原生语音发送已延后，`can_send_record` 返回 `yes=false`。
+
+### 读取 JSON 卡片（P19-A）
+
+QQ 的 Ark 卡片在消息事件、`get_msg` 和 `get_forward_msg` 节点中使用 OneBot `json` 段。以下是一个简化的入站示例。
+
+```json
+{"type":"json","data":{"data":"{\"app\":\"example.card\",\"prompt\":\"示例\"}"}}
+```
+
+读取 `segment.data.data` 并按 JSON 解析一次。这里保留 QQ 交给客户端的字符串，包括数字原文、空白和字段顺序。`raw_message` 使用 CQ 转义，优先使用消息段数组。应用需要自己识别卡片来源、验证链接并决定是否访问。收到卡片不会自动访问链接或发送回复。
+
+只接受顶层为对象的有效 JSON，单张上限为 65536 个 UTF-8 字节。每条消息或每个转发节点的卡片正文累计上限为 256 KiB。超出预算的卡片整体回退为文本 `[ark]`。格式错误、数组及仅有摘要的历史记录也使用这一占位符。缓存会保存符合条件的卡片原文，可能包含分享参数，请限制缓存和日志访问。发送 `json` 段仍返回 1403 `json-unsupported`。
+
+### 读取合并转发（P18）
+
+入站合并转发在事件和 `get_msg` 中表示为 `forward` 段。用该段的 `data.id` 查询，示例如下。
+
+```json
+{"action":"get_forward_msg","params":{"id":"<forward 段的 data.id>"},"echo":"read-1"}
+```
+
+也可用 `message_id` 传递同一个字符串标识。两个参数同时传入时必须一致。外层事件的数字消息 ID 和 QQ 原始资源 ID 均不能用于展开。标识仅在当前实例中有效，可能因重启、过期或缓存淘汰而失效。
+
+结果 `data.messages` 按原顺序列出节点，每个节点包含 `sender`、`time` 和消息段数组 `message`。遇到下一层 `forward` 时，用它自己的 `data.id` 再调用一次。默认每次最多展开 200 个节点，顶层深度为 0，最深为 4，标识有效期为 10 分钟。调用方也应限制累计节点数，遇到重复标识停止递归。节点的作者信息仅供展示，不能据此授予当前会话的权限。历史节点没有可供 `delete_msg` 或引用使用的独立消息 ID。
+
+图片使用已登记的 `image.data.file` 调用 `get_image`。普通文件须有 `file.data.file_id` 才能下载。部分转发只提供文件名，缺少大小或摘要，此时不发放下载标识。无法展开的卡片可能显示为 `[multiForward]`。尚不支持主动构造或发送合并转发。
+
+### 入站文件读取（P17-C）
+
+沿用入站原图的配置。启用 `bot.image` 且 `roots` 非空时，符合条件的私聊和群聊入站普通文件会登记到独立的文件缓存。开启图片读取的实例升级后也会获得此能力，请检查 OneBot 访问权限。文件下载只写入 `<cacheDir>/files`，应用可以只读挂载整个缓存目录。
+
+事件和 `get_msg` 的 `file` 段中，`data.file` 是显示名，`data.file_id` 是本实例生成的读取标识。请原样传递标识。只有文件名时无法下载。不要把路径、URL、QQ 内部 ID 或显示名当作读取标识。缓存过期、淘汰或 QQ 进程重启后，旧标识可能失效。
+
+两个动作均接受 `{"file_id":"<收到的标识>"}`，也可用 `file` 传标识，同时提供时必须相同。首次读取会请求 QQ 下载，按大小及 MD5 校验。单文件上限 10 MiB。仅有前 10 MB 的摘要时，最多接受 10,000,000 字节。
+
+- `get_file` 返回 `data.file` 绝对路径。QQ、前端和应用须能按同一路径读取该文件。
+- `download_file_stream` 仅支持正向和反向 WebSocket，应用无需挂载缓存。每次请求使用独立的 `echo`，按相同 `echo` 接收 `file_info`、从 0 开始的 `file_chunk` 和 `file_complete`。默认每块 65536 字节，`data.data` 是 Base64。收到完成帧并核对分块数与总字节数后再使用文件。失败、超时或断线时丢弃未完成的数据。
+
+### 文件发送与视频限制（P17）
+
+默认关闭。`onebot.attachmentRoots` 是允许读取的本地目录白名单（绝对路径），为空时 `file`/`video` 段返回 1403 `attachment-disabled`。同一消息只能有一个附件段，不能与文本、提及、图片或引用混发。`file` 段的 `data.file` 是本地绝对路径或 `file://` URL，可选 `data.name` 作为发送名；`video` 段只接受 `.mp4`，并核对 MP4 文件头。
+
+Linux QQ 私聊已验证文本文件、MP4 和 PNG 通过 `file` 段以可下载附件到达。PNG 等常见图片按发送名的扩展名走 QQ 文件选择器，不占用剪贴板。只有确认文件模式和文件名后才提交，失败时不回退到粘贴。需要在聊天中直接显示图片时使用 `image` 段。
+
+群聊已验证单个 PNG 和文本文件。对端均能按发送名下载，内容与源文件一致。共享写入下两次均返回 `message_id=0`、`unconfirmed`，不能根据这个结果自动补发。
+
+其他附件走隔离桌面剪贴板，会覆盖其原内容。本机 QQ 粘贴 MP4 只出现文件发送框，`video` 段返回 1403 `video-unsupported`。调用方不能把附件能力标志当成原生视频支持。
+
+文件必须在白名单目录内、是普通文件、非空且不超过 `attachmentMaxBytes`（默认 100 MiB）。目录、设备、FIFO、空文件、超限文件、相对路径、带 `..` 的路径、HTTP(S) 或其他 scheme、指向白名单外的链接都会被拒绝；最后一段符号链接一律不跟随。
+
+```json
+"onebot": {
+  "attachmentRoots": ["/srv/oicq/outbox"],
+  "attachmentMaxBytes": 104857600
+}
+```
+
+前端在发送前把文件复制到 `attachmentTmpDir`（未设置时沿用图片的运行目录规则：显式 `TMPDIR` → `OICQ_BOT_DIR` 同级 `run/` → 系统临时目录）下新建的 0700 私有目录，快照文件为 0600、basename 等于 `name`，边复制边计算 MD5 和字节数；桥只收到快照的绝对路径、名称、大小和 32 位小写十六进制 MD5，不会收到源路径。前端和 QQ 进程必须能以相同绝对路径看到该目录。应用容器可将独立发件目录挂载到前端可读的同一路径。不要把整个用户目录加入白名单。
+
+发送前先查询桥的 `state`：只有 `attachment: true` 才发送，旧桥或不报告该能力时返回 1403。`send.attachment` 的参数是 `{chat, kind, steps:[{type, path, name, size, md5}]}`，成功、失败、`boundary` 和 `uncertain` 的语义与 `send.rich` 相同，并沿用同一会话发送队列。共享写入模式仍返回未确认。独占模式只接受同一会话、同一自身 UID、边界后唯一新增、元素类型明确为 `file` 或 `video`，且大小与 MD5 都与快照一致的消息；文件名不构成证据。回读 `msg.get` 也必须通过同样的字节核对。无法确认时 `message_id` 为 0，不自动重发。桥返回 `video-unsupported` / `file-unsupported` 映射为 1403，`attachment-invalid` 映射为 1400；带 boundary 或 `uncertain` 的结果仍先按未确认处理。
+
+只有明确的提交前失败（负结果、无 boundary，且没有观察到该会话的自身消息）才立即删除快照。共享写入、已确认、boundary 后未匹配、`uncertain`、超时或断线都可能已经提交：QQ 编辑框清空不等于上传完成，因此快照保留到 `attachmentRetentionMs`（默认 5 分钟）后清理。清理定时器在进程内运行，进程提前退出可能遗留快照。拒绝信息只返回固定错误码与说明，底层路径和异常只写入本地日志。
 
 ## 发送结果（P11）
 
@@ -159,7 +276,8 @@ Base64 图片在私有子目录下创建。优先使用显式 `TMPDIR`，系统�
 | `text` + `at` + `image` | 支持（一条消息） | 段序保留：先粘贴图片、再 @、再正文（或调用方给的顺序）。上限仍是「一张图 + 任意个 @ + 任意文本」 |
 | `image` × 2–7 | 限 CKEditor | 需桥报告 `album`。允许在所有图片前加一个文本段，可含 LF。存在引用、提及、图文交错或超过七张时返回 1403，不拆分 |
 | `reply` | 支持（3.2.18 实测；3.2.35 待验证） | 真引用：靠 `.ml-item` 的 **DOM id 就是 msgId** 定位消息行 → 右键菜单点「引用」进回复态 → 输入正文 → 发送后回读 store 的 `replyElement.sourceMsgId` 校验。可与 `text`、`at`、`image` 同条（引用 + @ 已在群 30001 实测 `at_verified:true` + `reply.verified:true`） |
-| `face` / `record` / `video` / `file` / `json` | 1403 | `<type>-unsupported` |
+| `face` / `record` / `json` | 1403 | `<type>-unsupported` |
+| `file` / `video` | 见 P17 | 私聊文本文件和 MP4 文件已验证。当前客户端拒绝原生视频和图片文件附件。默认关闭，需 `attachmentRoots` 且桥报告 `state.attachment`。不与其他段混发 |
 
 ### `reply`（引用）怎么做的，以及它的边界
 
@@ -513,7 +631,15 @@ curl -s http://127.0.0.1:6700/healthz
       "chatMissTtlMs": 60000,
       "eval": false
     },
-    "rate": { "privatePerSecond": 1, "groupPerMinute": 20, "burst": 3 }
+    "rate": { "privatePerSecond": 1, "groupPerMinute": 20, "burst": 3 },
+    "image": {
+      "roots": ["/path/to/QQ/nt_data/Pic"],
+      "cacheDir": null,
+      "maxBytes": 16777216,
+      "maxEntries": 128,
+      "maxTotalBytes": 268435456,
+      "ttlMs": 86400000
+    }
   }
 }
 ```
@@ -581,7 +707,7 @@ node src/state-tool.js backup "$STATE" "$BACKUP"
 | --- | --- | --- |
 | 注入器 + 内嵌运行时 | `build/oicq.so`（`runtime/**` 经 `scripts/embed_runtime.py` 嵌入） | `runtime/` 无 npm 依赖 |
 | 桥内置插件 | `runtime/builtin/bot-bridge.js` | 只暴露 NDJSON socket + 白名单 RPC |
-| OneBot 前端 | `bot/src/{index,bridge,onebot,cq}.js` + `bot/src/transport/*` | 唯一依赖 `ws`（8.23.1） |
+| OneBot 前端 | `bot/src/{index,bridge,onebot,cq,attachment}.js` + `bot/src/transport/*` | `ws`（8.23.1）和 `silk-wasm`（3.7.1） |
 | 假桥 / 测试 | `bot/test/fake-bridge.js`、`bot/test/run.js`、`bot/test/{deploy,image-path}.js` | 零外部服务 |
 | 部署 | `bot/deploy/{oicq-onebot@,oicq-qq-lab@}.service`、`onebot-run`、`qq-lab-run`、`install.sh` | 单实例与 `--instance <label>` 两用 |
 | 升级演练 | `scripts/qq-upgrade-check.sh`、`scripts/qq-frame-shape.py` | 10 阶段，第一处差异即结论 |
@@ -623,3 +749,5 @@ node test/fake-bridge.js ...  # 假桥本体，多实例隔离验证用（见「
 ```
 
 `ctest` 里的 `onebot_test` 跑的就是它。
+
+Kisara 实际启用功能、部署差异和回归范围见 [兼容性矩阵](kisara-compat.md)。私聊 get_msg 在能核实接收方时附带 target_id，身份解析失败时省略。

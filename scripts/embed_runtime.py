@@ -26,6 +26,10 @@ PAYLOAD = [
     ("rate-limit.js", "rate-limit.js"),
     ("message.js", "message.js"),
     ("bot-store.js", "bot-store.js"),
+    ("image-registry.js", "image-registry.js"),
+    ("file-registry.js", "file-registry.js"),
+    ("forward-registry.js", "forward-registry.js"),
+    ("record-registry.js", "record-registry.js"),
     ("identity.js", "identity.js"),
     ("login-policy.js", "login-policy.js"),
 ]

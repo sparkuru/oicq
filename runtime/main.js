@@ -209,6 +209,14 @@
   // events), which is the same path the capture uses.
   let botStore = null;
   let botIdentity = null;
+  let imageRegistry = null;
+  let fileRegistry = null;
+  let forwardRegistry = null;
+  let recordRegistry = null;
+  let registerImagesFromMessage = null;
+  let registerFilesFromMessage = null;
+  let registerForwardsFromMessage = null;
+  let registerRecordsFromMessage = null;
   const botEventSinks = new Set();
   let botEventSeq = 0;
 
@@ -236,6 +244,61 @@
     botIngestRecords(botStore.frameRecords(payload), source);
   }
 
+  // Link image and file elements of a frame to their registries. The raw
+  // element array is the only place a source path exists; the stored message
+  // keeps the opaque token, so events, get_msg and a restart all agree on the
+  // identifier while the QQ path stays out of the store, the socket and logs.
+  function registerInboundMedia(records) {
+    if (!botStore || !Array.isArray(records)) return;
+    if (!imageRegistry && !fileRegistry && !recordRegistry) return;
+    for (const record of records) {
+      const rawId = record && (record.msgId ?? record.messageId);
+      if (rawId === undefined || rawId === null || !Array.isArray(record.elements)) continue;
+      const message = botStore.get(String(rawId));
+      if (!message) continue;
+      try {
+        // Direction comes from sender vs the account's own uid: sendType is
+        // not reliable for inbound media (real traffic shows 0).
+        if (imageRegistry && registerImagesFromMessage) {
+          registerImagesFromMessage(imageRegistry, message, record.elements, botStore.selfUid);
+        }
+        if (fileRegistry && registerFilesFromMessage) {
+          registerFilesFromMessage(fileRegistry, message, record.elements, botStore.selfUid);
+        }
+        if (recordRegistry && registerRecordsFromMessage) {
+          registerRecordsFromMessage(recordRegistry, message, record.elements, botStore.selfUid);
+        }
+      } catch (error) {
+        log('warn', 'media registration failed:', error && error.message);
+      }
+    }
+  }
+
+  // A merged-forward card is linked to its opaque token exactly like media:
+  // the raw element is the source, the stored element keeps only the token.
+  // The registry never reuses a token supplied by the element, so an inbound
+  // payload cannot inject an old one.
+  function registerInboundForwards(records) {
+    if (!botStore || !forwardRegistry || !registerForwardsFromMessage) return;
+    if (!Array.isArray(records)) return;
+    for (const record of records) {
+      const rawId = record && (record.msgId ?? record.messageId);
+      if (rawId === undefined || rawId === null || !Array.isArray(record.elements)) continue;
+      const message = botStore.get(String(rawId));
+      if (!message) continue;
+      try {
+        registerForwardsFromMessage(
+          forwardRegistry,
+          message,
+          record.elements,
+          botStore.selfUid,
+        );
+      } catch (error) {
+        log('warn', 'forward registration failed:', error && error.message);
+      }
+    }
+  }
+
   function botIngestRecords(records, source) {
     if (!botStore || !Array.isArray(records) || records.length === 0) return;
     // A recall can arrive two ways: as an update of a record we already hold
@@ -247,6 +310,8 @@
       if (record && Number(record.msgType) === 5 && record.msgId) recalled.add(String(record.msgId));
     }
     const result = botStore.ingest(records, source);
+    registerInboundMedia(records);
+    registerInboundForwards(records);
     for (const msgId of result.updated || []) {
       const message = botStore.get(msgId);
       if (!message) continue;
@@ -330,6 +395,10 @@
       return rest;
     });
     const { raw, ...rest } = message;
+    if (message.chatType === 2 && botIdentity) {
+      const evidence = botIdentity.memberRole(message.peerUid, message.senderUid, message.senderUin);
+      if (evidence) rest.senderRole = evidence;
+    }
     return { ...rest, elems };
   }
 
@@ -405,7 +474,7 @@
     if (!kernelRpc || !botIdentity) return { ok: false, code: 'unavailable' };
     if (!options.refresh) {
       const known = botIdentity.groupMembers(id);
-      if (known.complete && known.members.length > 0) {
+      if (known.complete && known.members.length > 0 && botIdentity.hasFreshMemberPage(id)) {
         return { ok: true, cached: true, ...known, ...botIdentity.coverage(id) };
       }
     }
@@ -660,12 +729,148 @@
     try {
       const { createBotStore } = require(path.join(__dirname, 'bot-store.js'));
       const { createIdentityDirectory } = require(path.join(__dirname, 'identity.js'));
+      const { createImageRegistry, registerMessageImages } = require(path.join(__dirname, 'image-registry.js'));
+      const { createFileRegistry, registerMessageFiles } = require(path.join(__dirname, 'file-registry.js'));
+      const { createForwardRegistry, registerMessageForwards } = require(path.join(__dirname, 'forward-registry.js'));
+      const { createRecordRegistry, registerMessageRecords } = require(path.join(__dirname, 'record-registry.js'));
+      registerImagesFromMessage = registerMessageImages;
+      registerFilesFromMessage = registerMessageFiles;
+      registerForwardsFromMessage = registerMessageForwards;
+      registerRecordsFromMessage = registerMessageRecords;
       botStore = createBotStore({
         persistPath: path.join(paths.data, 'bot-store.json'),
         log,
       });
       botIdentity = createIdentityDirectory({
         persistPath: path.join(paths.data, 'identity.json'),
+        log,
+      });
+      const imageConfig = (config.bot && config.bot.image) || {};
+      const imageRoots = Array.isArray(imageConfig.roots) ? imageConfig.roots : [];
+      const imageCacheDir = imageConfig.cacheDir || path.join(paths.data, 'images');
+      // One kernel call for inbound media. The registry owns every
+      // eligibility check, the request shape and the bounded wait; this only
+      // forwards the request object it built. No window switch, no message
+      // send, no URL, and it is not part of the bridge's kernel.call whitelist.
+      const downloadRichMedia = async (request) => {
+        if (!kernelRpc) {
+          throw Object.assign(new Error('kernel rpc is unavailable'), { code: 'unavailable' });
+        }
+        // The renderer method takes one wrapper object: a bare request
+        // answers promiseStatue fail. The registry's request stays the same
+        // inner object.
+        const response = await kernelRpc.call(
+          'nodeIKernelMsgService/downloadRichMedia',
+          [{ getReq: request }],
+          { timeout: config.bot.rpc.timeoutMs },
+        );
+        // Diagnosis only: the status and a numeric result code. Never the
+        // request, a path, a message id or any other identifier.
+        const body = response && response.body;
+        let resultCode = null;
+        if (body && typeof body === 'object') {
+          for (const key of ['result', 'errCode', 'errorCode', 'code']) {
+            const value = body[key];
+            if (typeof value === 'number' && Number.isFinite(value)) {
+              resultCode = value;
+              break;
+            }
+          }
+        }
+        const status = response && typeof response.promiseStatue === 'string'
+          ? response.promiseStatue
+          : '-';
+        log('debug', 'media download', status, resultCode === null ? '-' : resultCode);
+        return response;
+      };
+      imageRegistry = createImageRegistry({
+        enabled: imageConfig.enabled !== false,
+        roots: imageRoots,
+        cacheDir: imageCacheDir,
+        maxBytes: imageConfig.maxBytes,
+        maxEntries: imageConfig.maxEntries,
+        maxTotalBytes: imageConfig.maxTotalBytes,
+        ttlMs: imageConfig.ttlMs,
+        log,
+        // On-demand original for a registered inbound image whose source is
+        // under an allowed root but not on disk yet.
+        download: downloadRichMedia,
+      });
+      // Inbound ordinary files reuse the image configuration on purpose: they
+      // are enabled only when the image registry is enabled and has roots,
+      // share its isolated cache, and live in a dedicated files/ subdirectory.
+      // Their own limits (10 MiB per file, count, bytes, TTL) are enforced by
+      // the registry.
+      fileRegistry = createFileRegistry({
+        enabled: imageConfig.enabled !== false && imageRoots.length > 0,
+        roots: imageRoots,
+        cacheDir: path.join(imageCacheDir, 'files'),
+        maxEntries: imageConfig.maxEntries,
+        maxTotalBytes: imageConfig.maxTotalBytes,
+        ttlMs: imageConfig.ttlMs,
+        log,
+        download: downloadRichMedia,
+      });
+      // Inbound voice has its own root allow-list (QQ's private Ptt directory)
+      // but shares the image cache: copies live in records/ as <token>.silk.
+      // Limits are the same media budget; the per-file cap is hard 2 MiB.
+      const recordConfig = (config.bot && config.bot.record) || {};
+      const recordRoots = Array.isArray(recordConfig.roots) ? recordConfig.roots : [];
+      recordRegistry = createRecordRegistry({
+        enabled: recordConfig.enabled !== false && recordRoots.length > 0,
+        roots: recordRoots,
+        cacheDir: path.join(imageCacheDir, 'records'),
+        maxEntries: imageConfig.maxEntries,
+        maxTotalBytes: imageConfig.maxTotalBytes,
+        ttlMs: imageConfig.ttlMs,
+        log,
+        download: downloadRichMedia,
+      });
+      // The merged-forward source is kept here, never in the message store.
+      // One kernel method, called only with the peer/root/current ids of an
+      // entry the registry itself created; the bridge never supplies them.
+      const fetchMultiMsg = async (request, callOptions = {}) => {
+        if (!kernelRpc) {
+          throw Object.assign(new Error('kernel rpc is unavailable'), { code: 'unavailable' });
+        }
+        return kernelRpc.call(
+          'nodeIKernelMsgService/getMultiMsg',
+          [{
+            peer: {
+              chatType: request.peer.chatType,
+              peerUid: request.peer.peerUid,
+              guildId: '',
+            },
+            rootMsgId: request.rootMsgId,
+            // Renderer-side name for the current node; the native dispatcher's
+            // semantic is (peer, rootMsgId, currentMsgId). Verified on the real
+            // client for private and group top-level expansion; nested
+            // requests keep peer/root and change only this id.
+            parentMsgId: request.currentMsgId,
+          }],
+          {
+            timeout: config.bot.rpc.timeoutMs,
+            callbackId: callOptions.callbackId,
+          },
+        );
+      };
+      forwardRegistry = createForwardRegistry({
+        fetchMultiMsg,
+        imageRegistry,
+        fileRegistry,
+        recordRegistry,
+        // Every in-flight forward call has one callback id to suppress. Keep
+        // room for the configured RPC window (plus a margin) so a busy account
+        // never drops an id while its reply can still arrive.
+        maxSuppressed: Math.max(256, Number(config.bot.rpc.maxPending) * 2 || 0),
+        // A late reply is still a reply: keep the id longer than the RPC can
+        // possibly wait, so the down-link is never ingested after a timeout.
+        suppressionMs: Math.max(60000, Number(config.bot.rpc.timeoutMs) + 30000),
+        selfUid: () => botStore.selfUid || (botIdentity.self() && botIdentity.self().uid) || null,
+        resolveSender: (uid) => {
+          const hit = botIdentity.lookup(uid);
+          return hit ? { uin: hit.uin, nickname: hit.displayName } : null;
+        },
         log,
       });
       const loaded = await botStore.load();
@@ -678,7 +883,31 @@
           `members=${botIdentity.summary().members}`,
           `restored=${loaded.restored}/${known.restored}+${known.members}`);
       if (kernelBridge && typeof kernelBridge.onFrame === 'function') {
+        // Opening a merged forward by hand in QQ is a real renderer RPC. Its
+        // response is history, not new messages, so remember that callback id
+        // for the same bounded suppression the runtime's own calls use. The
+        // registry accepts only getMultiMsg; every other RPC is untouched.
+        kernelBridge.onFrame('receive', (context) => {
+          try {
+            if (forwardRegistry) {
+              forwardRegistry.suppressRendererCall(
+                context && context.method,
+                context && context.callbackId,
+              );
+            }
+          } catch (error) {
+            log('warn', 'forward receive suppression failed:', error && error.message);
+          }
+        });
         kernelBridge.onFrame('send', (context) => {
+          // A forward.get kernel reply travels on the same down-link as a
+          // message push. Its msgList is history, not new messages: ingesting
+          // it would store every node (and make it recallable) and emit them
+          // as events. The registry marks its own callback ids; the id is
+          // never logged.
+          if (forwardRegistry && context && forwardRegistry.isSuppressed(context.callbackId)) {
+            return;
+          }
           try {
             botObserveFrame(context);
           } catch (error) {
@@ -1170,7 +1399,38 @@
           sendImage: (spec) => sendImageViaUi(spec),
           imageProof: (file, sha256) => pngProof(file, 'sha256', sha256),
           sentProof: (message) => sentImageProof(message),
+          // Inbound originals: only tokens this instance registered resolve;
+          // the answer is a local cache path, never a QQ path. `imageGet` stays
+          // synchronous; `imageResolve` is the explicit get_image path that may
+          // ask the kernel for a missing original and wait for it.
+          imageGet: (file) => (imageRegistry
+            ? imageRegistry.get(file)
+            : { ok: false, code: 'disabled', detail: 'registry-unavailable' }),
+          imageResolve: (file, options) => (imageRegistry
+            ? imageRegistry.resolve(file, options)
+            : Promise.resolve({ ok: false, code: 'disabled', detail: 'registry-unavailable' })),
+          imageSummary: () => (imageRegistry ? imageRegistry.summary() : null),
+          // Inbound ordinary files: the parameter is the opaque token from a
+          // file segment's attachmentId. Only a token this instance registered
+          // resolves; the answer is a verified local cache path.
+          fileResolve: (file, options) => (fileRegistry
+            ? fileRegistry.resolve(file, options)
+            : Promise.resolve({ ok: false, code: 'disabled', detail: 'registry-unavailable' })),
+          // Inbound voice: file is the opaque token from an audio segment's
+          // recordId. The answer is a verified local SILK cache path.
+          recordResolve: (file, options) => (recordRegistry
+            ? recordRegistry.resolve(file, options)
+            : Promise.resolve({ ok: false, code: 'disabled' })),
+          recordSummary: () => (recordRegistry ? recordRegistry.summary() : null),
+          // Inbound merged forward: id is the opaque token from a
+          // multiForward element. The registry owns the peer/root/current
+          // source and the kernel call; no other parameter reaches it.
+          forwardGet: (id, options) => (forwardRegistry
+            ? forwardRegistry.get(id, options)
+            : Promise.resolve({ ok: false, code: 'disabled' })),
+          forwardSummary: () => (forwardRegistry ? forwardRegistry.summary() : null),
           sendRich: (spec) => sendMessageViaUi(spec),
+          sendAttachment: (spec) => sendAttachmentViaUi(spec),
         })
         : null,
       kernel: manifest.builtin
@@ -2634,7 +2894,7 @@
     return null;
   }
 
-  async function openChatByName(contents, chat, timeoutMs = 40000) {
+  async function openChatByName(contents, chat, timeoutMs = 40000, group = false) {
     const name = String(chat || '');
     if (!name) return { ok: false, code: 'chat-not-found', detail: 'chat name required' };
     const deadline = Date.now() + timeoutMs;
@@ -2655,7 +2915,15 @@
       // chat; different texts are different chats and must not be guessed.
       const distinct = [...new Set(hits.map((hit) => hit.text))];
       if (distinct.length !== 1) return { ok: false, rows: rows.length, matches: distinct.length, hits: hits.length };
-      const r = hits[0].el.getBoundingClientRect();
+      // Pinned rows can be painted twice at different widths. Do not click
+      // through an overlay, or let visibility resolve distinct namesakes.
+      const hit = titles ? hits.find(({ el }) => {
+        const r = el.getBoundingClientRect();
+        return el.contains(document.elementFromPoint(Math.round(r.left + r.width / 2),
+          Math.round(r.top + r.height / 2)));
+      }) : hits[0];
+      if (!hit) return { ok: false, rows: rows.length, matches: 1 };
+      const r = hit.el.getBoundingClientRect();
       return {
         ok: true,
         x: Math.round(r.left + r.width / 2),
@@ -2679,14 +2947,14 @@
         // The row listens for the mouse sequence; element.click() does nothing.
         contents.sendInputEvent({ type: 'mouseDown', x: found.x, y: found.y, button: 'left', clickCount: 1 });
         contents.sendInputEvent({ type: 'mouseUp', x: found.x, y: found.y, button: 'left', clickCount: 1 });
-        if (await waitChatOpen(contents, name, 2000, found.titles)) {
+        if (await waitChatOpen(contents, name, 2000, found.titles, group)) {
           return { ok: true, x: found.x, y: found.y, via: 'input' };
         }
         // 3.2.35: the same coordinates open the chat through a real click but
         // not through injected mouse events. Replay the row's DOM sequence and
         // require the open state before returning success.
         await dispatchDomClick(contents, found.x, found.y);
-        if (await waitChatOpen(contents, name, 3000, found.titles)) {
+        if (await waitChatOpen(contents, name, 3000, found.titles, group)) {
           log('info', 'chat opened through dom click', name);
           return { ok: true, x: found.x, y: found.y, via: 'dom' };
         }
@@ -3638,7 +3906,7 @@
   // client ignored looks exactly like a click that worked, so the open state
   // has to be read back before typing into whatever composer happens to be
   // mounted.
-  async function chatOpenState(contents) {
+  async function chatOpenState(contents, group = false) {
     try {
       return await contents.executeJavaScript(`(() => {
         const aio = document.querySelector(".aio");
@@ -3648,7 +3916,9 @@
         return {
           width: aio ? Math.round(aio.getBoundingClientRect().width) : 0,
           header: header ? String(header.textContent || "").trim() : "",
-          contact: contact?.textContent.trim(),
+          // In a group the surrounding node also includes a member count.
+          contact: (${group === true} && contact?.querySelector('.text-ellipsis')
+            || contact)?.textContent.trim(),
         };
       })()`);
     } catch {
@@ -3656,12 +3926,12 @@
     }
   }
 
-  async function waitChatOpen(contents, name, timeoutMs, requireTitle = false) {
+  async function waitChatOpen(contents, name, timeoutMs, requireTitle = false, group = false) {
     const deadline = Date.now() + Math.max(200, timeoutMs);
     let last = null;
     while (Date.now() < deadline) {
       // eslint-disable-next-line no-await-in-loop
-      last = await chatOpenState(contents);
+      last = await chatOpenState(contents, group);
       if (last && last.width > 0 && (requireTitle ? last.contact === name
         : (!last.header || last.header.includes(name)))) return true;
       // eslint-disable-next-line no-await-in-loop
@@ -4390,7 +4660,7 @@
             detail: `cached miss for ${Math.ceil((missUntil - Date.now()) / 1000)}s (lookup is expensive)`,
           });
         }
-        let opened = await openChatByName(contents, chat, lookupMs);
+        let opened = await openChatByName(contents, chat, lookupMs, plan.group);
         if (!opened.ok) {
           if (opened.code === 'chat-not-found' || opened.code === 'chat-click-ineffective') {
             chatMissUntil.set(missKey, Date.now() + missTtlMs);
@@ -4409,7 +4679,7 @@
         // modal is worth more than a longer timeout.
         if (!boundary && !submitted.ok && submitted.code === 'composer-empty' && (dismissed || 0) > 0) {
           await dismissClientDialogs(contents);
-          opened = await openChatByName(contents, chat, lookupMs);
+          opened = await openChatByName(contents, chat, lookupMs, plan.group);
           if (opened.ok) {
             await new Promise((resolve) => setTimeout(resolve, 900));
             submitted = await submitPlan(contents, plan, composerTimeoutMs, async () => {
@@ -4456,6 +4726,958 @@
 
   function sendImageViaUi(spec) {
     return sendMessageViaUi({ ...(spec || {}), text: '', ats: [] });
+  }
+
+  // --------------------------------------------------------- attachment send
+  // P17: native file/video send through the client's own UI. The OneBot front
+  // end owns `onebot.attachmentRoots`, the stable snapshot and
+  // `basename(path) === name`; this side validates the snapshot again before
+  // anything touches the composer. A path is never typed as text and no
+  // sendMsg frame is forged: the file is offered as one text/uri-list paste,
+  // and the send is committed only after the exact attachment is visible in
+  // the editor or in a send dialog.
+  const ATTACHMENT_NAME_MAX = 255;
+  const ATTACHMENT_HINT = 'file|attach|video|media|upload|transfer';
+  // Pasted as a file, these are what the composer turns into an image element.
+  // They are not refused any more: a `file` with one of these extensions goes
+  // through the client's own file chooser (P17-B) and is accepted only when the
+  // send dialog shows it in file mode. It never falls back to a paste or to an
+  // image send.
+  const ATTACHMENT_IMAGE_EXT = new Set([
+    '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.tif', '.tiff',
+    '.ico', '.avif', '.heic', '.svg',
+  ]);
+
+  function imageFileStep(step) {
+    return Boolean(step) && step.type === 'file'
+      && ATTACHMENT_IMAGE_EXT.has(path.extname(String(step.name || '')).toLowerCase());
+  }
+
+  // Hash the file instead of trusting the caller's md5: the front end hashed
+  // its snapshot, and this is what proves the bytes did not change since.
+  function md5File(file) {
+    return new Promise((resolve) => {
+      let hash;
+      let stream;
+      try {
+        hash = require('node:crypto').createHash('md5');
+        stream = fs.createReadStream(file);
+      } catch {
+        resolve(null);
+        return;
+      }
+      stream.on('error', () => resolve(null));
+      stream.on('data', (chunk) => hash.update(chunk));
+      stream.on('end', () => resolve(hash.digest('hex')));
+    });
+  }
+
+  // Every declared field is checked against the file on disk. Failures are
+  // codes: the path, the name and the content never enter a log or an answer.
+  async function validateAttachmentSteps(steps) {
+    if (!Array.isArray(steps) || steps.length !== 1) return { ok: false, code: 'one-attachment' };
+    const step = steps[0];
+    if (!step || typeof step !== 'object') return { ok: false, code: 'bad-step' };
+    if (step.type !== 'file' && step.type !== 'video') return { ok: false, code: 'unsupported-type' };
+    const file = typeof step.path === 'string' ? step.path : '';
+    if (!file || !path.isAbsolute(file) || file.includes('\0') || /[\r\n]/.test(file)) {
+      return { ok: false, code: 'bad-path' };
+    }
+    const name = typeof step.name === 'string' ? step.name : '';
+    if (!name || Buffer.byteLength(name, 'utf8') > ATTACHMENT_NAME_MAX
+        || name === '.' || name === '..' || /[\\/\u0000-\u001f\u007f]/.test(name)
+        || path.basename(name) !== name) {
+      return { ok: false, code: 'bad-name' };
+    }
+    if (path.basename(file) !== name) return { ok: false, code: 'name-mismatch' };
+    const size = step.size;
+    if (!Number.isSafeInteger(size) || size < 0) return { ok: false, code: 'bad-size' };
+    const md5 = typeof step.md5 === 'string' ? step.md5 : '';
+    if (!/^[0-9a-f]{32}$/.test(md5)) return { ok: false, code: 'bad-md5' };
+    // lstat is the only way to see a symlink, but the observation surface can
+    // answer ENOENT for a path it hides. open() is not hidden, so a failed
+    // lstat is not proof the file is missing; the descriptor decides.
+    try {
+      if (!fs.lstatSync(file).isFile()) return { ok: false, code: 'not-a-file' };
+    } catch {
+      /* hidden or missing; open decides */
+    }
+    let fd;
+    try {
+      fd = fs.openSync(file, 'r');
+    } catch {
+      return { ok: false, code: 'missing' };
+    }
+    try {
+      const before = fs.fstatSync(fd);
+      if (!before.isFile()) return { ok: false, code: 'not-a-file' };
+      if (before.size !== size) return { ok: false, code: 'size-mismatch' };
+      if (step.type === 'video') {
+        // Same container rule as the front end: .mp4 by name, and a real MP4
+        // header ("ftyp" at offset 4) instead of a renamed file.
+        if (path.extname(name).toLowerCase() !== '.mp4') return { ok: false, code: 'not-mp4' };
+        const head = Buffer.alloc(12);
+        const read = fs.readSync(fd, head, 0, 12, 0);
+        if (read < 12 || head.toString('latin1', 4, 8) !== 'ftyp') {
+          return { ok: false, code: 'not-mp4' };
+        }
+      }
+      const digest = await md5File(file);
+      if (!digest) return { ok: false, code: 'unreadable' };
+      if (digest !== md5) return { ok: false, code: 'md5-mismatch' };
+      const after = fs.fstatSync(fd);
+      if (after.size !== size || after.mtimeMs !== before.mtimeMs) return { ok: false, code: 'changed' };
+      // The descriptor follows the old inode if the path was replaced; a fresh
+      // open of the path has to describe the same file.
+      let verify;
+      try {
+        verify = fs.openSync(file, 'r');
+      } catch {
+        return { ok: false, code: 'changed' };
+      }
+      try {
+        const now = fs.fstatSync(verify);
+        if (now.dev !== before.dev || now.ino !== before.ino
+            || now.size !== size || now.mtimeMs !== before.mtimeMs) {
+          return { ok: false, code: 'changed' };
+        }
+      } finally {
+        fs.closeSync(verify);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    return { ok: true, step: { type: step.type, path: file, name, size, md5 } };
+  }
+
+  // One dialog lookup shared by the probe and the click. Nested wrappers (a
+  // q-dialog-modal around a q-dialog) describe the same dialog: merging by
+  // containment keeps one representative per nested group, so one real dialog
+  // counts once while two independent dialogs stay two and conflict.
+  const ATTACHMENT_DIALOG_HELPERS = `
+    const laidOut = (el) => {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const visible = (el) => {
+      if (!laidOut(el)) return false;
+      const style = getComputedStyle(el);
+      return style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0';
+    };
+    const classList = (el) => String((el && el.className) || '').split(/\\s+/).filter(Boolean);
+    const findDialogs = () => {
+      const candidates = [...document.querySelectorAll('[role="dialog"], .q-dialog, [class*="modal"]')]
+        .filter((el) => {
+          if (!visible(el)) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 150 && r.height > 80;
+        });
+      // One nested group is one dialog; its outermost member carries the whole
+      // title, body, options and footer. Independent dialogs are not nested and
+      // therefore stay separate.
+      return candidates.filter((el) => !candidates.some((other) => other !== el && other.contains(el)));
+    };
+    const findButtons = (dialog) => {
+      const all = [...dialog.querySelectorAll(
+        'button, [role="button"], [class*="btn"], .q-button, [class*="q-button"]',
+      )].filter(visible);
+      // Innermost widget: a click dispatched there bubbles to every wrapper
+      // handler, while a click on the wrapper would never reach the control.
+      return all.filter((el) => !all.some((other) => other !== el && el.contains(other)));
+    };
+    const isSend = (el) => /^(发送|发送文件|确定|Send)/.test(String(el.textContent || '').trim());
+    const dialogInfo = (el, name) => {
+      const buttons = findButtons(el);
+      const boxes = [...el.querySelectorAll(
+        'input[type="checkbox"], [role="checkbox"], [class*="checkbox"]',
+      )].filter(visible);
+      const checked = boxes.filter((box) => box.checked === true
+        || (box.getAttribute && box.getAttribute('aria-checked') === 'true')
+        || /checked|active|selected/i.test(String(box.className || '')));
+      const videoControls = [...el.querySelectorAll(
+        'input, label, [role="tab"], [role="radio"], [class*="switch"], [class*="tab"], [class*="option"]',
+      )].filter(visible).filter((node) => /视频/.test(String(node.textContent || '') + ' '
+        + String(node.getAttribute ? node.getAttribute('aria-label') : '')));
+      const videoOn = videoControls.some((node) => node.checked === true
+        || (node.getAttribute && (node.getAttribute('aria-checked') === 'true'
+          || node.getAttribute('aria-selected') === 'true'))
+        || /checked|active|selected/i.test(String(node.className || '')));
+      const largeImage = [...el.querySelectorAll('img')].filter(visible).some((img) => {
+        const r = img.getBoundingClientRect();
+        return r.width >= 120 && r.height >= 120;
+      });
+      // Real file dialog: q-dialog > .send-file-msg > … > .file-item >
+      // .file-name + .file-info. The dialog's textContent concatenates the name
+      // and the size, so the name is compared on the .file-name node alone.
+      const rawItems = [...el.querySelectorAll('.file-item')].filter(visible);
+      const items = rawItems.filter((item) =>
+        !rawItems.some((other) => other !== item && other.contains(item)));
+      const names = items.flatMap((item) => [...item.querySelectorAll('.file-name')].filter(visible));
+      const named = items.length === 1 && names.length === 1
+        && (String(names[0].textContent || '').trim() === name
+          || String(names[0].getAttribute ? names[0].getAttribute('title') : '').trim() === name);
+      return {
+        named,
+        fileMode: [...el.querySelectorAll('.send-file-msg')].some(visible),
+        sends: buttons.filter(isSend).length,
+        checkboxChecked: checked.length > 0,
+        videoTag: [...el.querySelectorAll('video')].some(visible),
+        videoSwitchOn: videoOn,
+        sendVideoTitle: String(el.textContent || '').includes('发送视频'),
+        imageMode: String(el.textContent || '').includes('发送图片') || largeImage,
+      };
+    };
+  `;
+
+  // SAFE diagnostics: booleans, counts and DOM class names only. The name and
+  // the path are matched inside the page and are never returned.
+  async function attachmentProbe(contents, name, file) {
+    try {
+      return await contents.executeJavaScript(`(() => {
+        ${ATTACHMENT_DIALOG_HELPERS}
+        const name = ${JSON.stringify(String(name || ''))};
+        const file = ${JSON.stringify(String(file || ''))};
+        const editor = ${EDITOR_ROOT_JS};
+        const hint = new RegExp(${JSON.stringify(ATTACHMENT_HINT)}, 'i');
+        const nodes = editor ? [...editor.querySelectorAll('*')].filter(laidOut) : [];
+        const carriesName = (el) => {
+          const text = String(el.textContent || '');
+          const attrs = ['title', 'aria-label', 'alt', 'data-file-name', 'data-name']
+            .map((key) => (el.getAttribute ? el.getAttribute(key) : ''))
+            .filter(Boolean).join(' ');
+          return Boolean(name) && (text.includes(name) || attrs.includes(name));
+        };
+        const named = nodes.filter(carriesName);
+        const hinted = nodes.filter((el) => hint.test(String(el.className || ''))
+          || el.tagName === 'VIDEO' || el.tagName === 'FILE');
+        // One chip is a wrapper plus inner nodes: keep the outermost only.
+        const roots = hinted.filter((el) => !hinted.some((other) => other !== el && other.contains(el)));
+        const text = editor ? String(editor.innerText || editor.textContent || '') : '';
+        // Text that is not part of an attachment root would be sent along with
+        // it. Placeholder and separator widgets are not content.
+        const strayText = (() => {
+          let out = '';
+          const visit = (node) => {
+            for (const child of node.childNodes || []) {
+              if (roots.some((root) => root === child || root.contains(child))) continue;
+              if (child.nodeType === 3) {
+                out += child.nodeValue || '';
+                continue;
+              }
+              if (/placeholder|separator/i.test(String(child.className || ''))) continue;
+              visit(child);
+            }
+          };
+          if (editor) visit(editor);
+          return out.replace(/[\\s\\u200b\\u200c\\u200d\\ufeff]/g, '').length > 0;
+        })();
+        const images = nodes.filter((el) => el.tagName === 'IMG');
+        const dialogs = findDialogs().slice(0, 4).map((el) => dialogInfo(el, name));
+        return {
+          editor: Boolean(editor),
+          named: named.length,
+          roots: roots.length,
+          namedRoots: roots.filter(carriesName).length,
+          classes: [...new Set(roots.flatMap(classList))]
+            .filter((value) => /^[a-z0-9_-]{1,40}$/i.test(value)).slice(0, 8),
+          images: images.length,
+          // An icon or thumbnail inside the chip is expected; an image next to
+          // it is a stray paste and must veto the send.
+          strayImages: images.filter((img) => !roots.some((root) => root.contains(img))).length,
+          videos: nodes.filter((el) => el.tagName === 'VIDEO').length,
+          strayText,
+          pathText: Boolean(editor && file && text.includes(file)),
+          uriText: Boolean(editor) && /file:\\/\\//i.test(text),
+          dialogs,
+        };
+      })()`);
+    } catch {
+      return null;
+    }
+  }
+
+  // Turn the probe into one decision. Nothing is submitted unless exactly one
+  // attachment is positively identified and no stray text rides along.
+  function attachmentVerdict(probe, type) {
+    if (!probe || typeof probe !== 'object') return { state: 'none' };
+    const dialogs = Array.isArray(probe.dialogs) ? probe.dialogs : [];
+    if (dialogs.length) {
+      const recognized = dialogs.filter((dialog) => dialog && dialog.named && dialog.sends > 0);
+      // A chip in the editor next to the dialog would be left behind as a
+      // draft, and text would be sent later: both make the outcome unclear.
+      if (dialogs.length !== 1 || recognized.length !== 1 || probe.roots > 0 || probe.strayText) {
+        return { state: 'dialog-ambiguous' };
+      }
+      return { state: 'dialog' };
+    }
+    if (probe.roots === 1 && probe.namedRoots === 1 && !probe.strayText) {
+      // A file must never ride along with an image; for a video the thumbnail
+      // is expected, so only the file case can rule images out. An image
+      // inside the chip (icon, thumbnail) is not a stray one.
+      const strayImages = probe.strayImages === undefined ? probe.images : probe.strayImages;
+      if (type === 'file' && strayImages > 0) return { state: 'mixed' };
+      return { state: 'editor' };
+    }
+    if (probe.named > 0 || probe.uriText) return { state: 'text' };
+    return { state: 'none' };
+  }
+
+  // Clipboard insertion: a file manager copies files as text/uri-list, so the
+  // composer sees a real file paste. Everything else is cleared first so a
+  // stale image or text cannot be pasted instead.
+  async function pasteUriList(contents, file) {
+    try {
+      if (!electron || !electron.clipboard) return { ok: false, code: 'attachment-insert-failed' };
+      const { pathToFileURL } = require('node:url');
+      const list = `${pathToFileURL(file).href}\r\n`;
+      // Only the URI list: a stale image or text must not be pasted instead.
+      electron.clipboard.clear();
+      electron.clipboard.writeBuffer('text/uri-list', Buffer.from(list, 'utf8'));
+      contents.paste();
+      return { ok: true };
+    } catch {
+      return { ok: false, code: 'attachment-insert-failed' };
+    }
+  }
+
+  async function waitAttachmentState(contents, name, file, type, timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    let probe = null;
+    let verdict = { state: 'none' };
+    while (Date.now() < deadline) {
+      // eslint-disable-next-line no-await-in-loop
+      probe = await attachmentProbe(contents, name, file);
+      verdict = attachmentVerdict(probe, type);
+      if (verdict.state !== 'none') return { probe, verdict };
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+    return { probe, verdict };
+  }
+
+  async function resetComposer(contents) {
+    await clearComposer(contents);
+    if (!(await waitComposerEmpty(contents, 2000))) return false;
+    // A reply chip is composer state, not content: clearing the editor leaves
+    // it behind, and the attachment would go out as a reply to a stale target.
+    // Drop it through the client's own delete control; refuse when it stays.
+    try {
+      const chip = await contents.executeJavaScript(
+        `Boolean([...document.querySelectorAll('.editor-el__reply')].find((el) => el.getClientRects().length))`,
+      );
+      if (chip) {
+        await contents.executeJavaScript(`(() => {
+          const del = document.querySelector('.editor-el__reply-delete');
+          if (!del) return false;
+          const r = del.getBoundingClientRect();
+          const base = {
+            bubbles: true, cancelable: true, view: window, button: 0, buttons: 1,
+            clientX: Math.round(r.x + r.width / 2), clientY: Math.round(r.y + r.height / 2),
+          };
+          for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+            del.dispatchEvent(new (type.startsWith('pointer') ? PointerEvent : MouseEvent)(type, base));
+          }
+          return true;
+        })()`);
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        const still = await contents.executeJavaScript(
+          `Boolean([...document.querySelectorAll('.editor-el__reply')].find((el) => el.getClientRects().length))`,
+        );
+        if (still) return false;
+      }
+    } catch {
+      return false;
+    }
+    return true;
+  }
+
+  // A video may only be sent when the dialog proves both the video preview and
+  // the video mode. Anything less would silently upload the MP4 as a file.
+  function videoDialogProof(info) {
+    return Boolean(info)
+      && info.named === true
+      && info.videoTag === true
+      && info.fileMode !== true
+      && info.checkboxChecked !== true
+      && (info.videoSwitchOn === true || info.sendVideoTitle === true);
+  }
+
+  // The dialog has to agree with the requested kind. A matched .file-item in
+  // .send-file-msg is file mode: video is refused rather than uploaded as a
+  // file, and a file that the dialog would treat as an image is refused too.
+  function attachmentDialogAllowed(info, type) {
+    if (!info || info.named !== true || info.sends < 1) {
+      return { ok: false, code: 'attachment-dialog-ambiguous' };
+    }
+    if (type === 'video') {
+      return videoDialogProof(info) ? { ok: true } : { ok: false, code: 'video-unsupported' };
+    }
+    if (info.imageMode === true && info.fileMode !== true) {
+      return { ok: false, code: 'file-unsupported' };
+    }
+    return { ok: true };
+  }
+
+  // An editor chip is reliable evidence for video only when it is a real video
+  // node with a video class; a generic file card is not.
+  function attachmentEditorAllowed(probe, type) {
+    if (type !== 'video') return { ok: true };
+    const classes = probe && Array.isArray(probe.classes) ? probe.classes.join(' ') : '';
+    if (probe && probe.videos > 0 && /video/i.test(classes)) return { ok: true };
+    return { ok: false, code: 'video-unsupported' };
+  }
+
+  // Linux QQ opens a native GTK chooser from the chat function bar; there is
+  // no <input type=file> to drive. The button was verified on the real client:
+  // one visible #id-func-bar-folder with aria-label 文件, and a DOM click opens
+  // the chooser.
+  async function clickFilePicker(contents) {
+    try {
+      const result = await contents.executeJavaScript(`(() => {
+        const buttons = [...document.querySelectorAll(
+          '.chat-func-bar #id-func-bar-folder[aria-label="文件"]',
+        )].filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
+        if (buttons.length !== 1) {
+          return { ok: false, code: 'file-picker-ambiguous', count: buttons.length };
+        }
+        buttons[0].click();
+        return { ok: true };
+      })()`);
+      if (result && result.ok) return { ok: true };
+      return {
+        ok: false,
+        code: (result && result.code) || 'file-picker-missing',
+        count: result && result.count,
+      };
+    } catch {
+      return { ok: false, code: 'file-picker-missing' };
+    }
+  }
+
+  // Capture exactly one native chooser call for this window while the button
+  // click runs, and answer it with the already validated snapshot. The call is
+  // served only when the initiating window is this one and the chooser accepts
+  // one file of this type; every other call is handed to the real dialog
+  // untouched. All branches, including a timeout, restore the functions.
+  async function withFileDialogCapture(contents, step, timeoutMs, task) {
+    const diag = {
+      args: 'none', window: false, openFile: false, multi: false,
+      filter: false, served: false, restored: false,
+    };
+    const host = typeof electron === 'undefined' ? null : electron;
+    const dialogApi = host && host.dialog;
+    const hasAsync = Boolean(dialogApi && typeof dialogApi.showOpenDialog === 'function');
+    const hasSync = Boolean(dialogApi && typeof dialogApi.showOpenDialogSync === 'function');
+    if (!hasAsync && !hasSync) return { ok: false, code: 'file-picker-unavailable', diag };
+    const original = {
+      async: hasAsync ? dialogApi.showOpenDialog : null,
+      sync: hasSync ? dialogApi.showOpenDialogSync : null,
+    };
+    let served = false;
+    let settle = () => {};
+    let expire = () => {};
+    const captured = new Promise((resolve) => { settle = resolve; });
+    const expired = new Promise((resolve) => { expire = resolve; });
+    const targetId = Number(contents && contents.id);
+    const sameWindow = (win) => {
+      try {
+        if (!win || !win.webContents) return false;
+        if (typeof win.isDestroyed === 'function' && win.isDestroyed()) return false;
+        return Number(win.webContents.id) === targetId;
+      } catch {
+        return false;
+      }
+    };
+    const focusedMatch = () => {
+      try {
+        const win = host.BrowserWindow && host.BrowserWindow.getFocusedWindow
+          ? host.BrowserWindow.getFocusedWindow() : null;
+        return sameWindow(win);
+      } catch {
+        return false;
+      }
+    };
+    const split = (args) => {
+      const list = Array.from(args || []);
+      const first = list[0];
+      if (first && typeof first === 'object' && first.webContents) {
+        return { win: first, options: list[1] || {}, shape: 'window+options' };
+      }
+      return { win: null, options: first || {}, shape: 'options' };
+    };
+    const acceptable = (args) => {
+      const { win, options, shape } = split(args);
+      const props = Array.isArray(options.properties) && options.properties.length
+        ? options.properties : ['openFile'];
+      const windowMatch = win ? sameWindow(win) : focusedMatch();
+      const openFile = props.includes('openFile') && !props.includes('openDirectory');
+      const multi = props.includes('multiSelections');
+      const ext = path.extname(String(step.name || '')).slice(1).toLowerCase();
+      const filters = Array.isArray(options.filters) ? options.filters : [];
+      const filterMatch = filters.length === 0 || filters.some((filter) => {
+        const list = filter && Array.isArray(filter.extensions) ? filter.extensions : [];
+        return list.some((value) => {
+          const item = String(value || '').toLowerCase().replace(/^\*?\./, '');
+          return item === ext || item === '*';
+        });
+      });
+      // The snapshot must still be the same regular file.
+      let fileOk = false;
+      try {
+        const stat = fs.statSync(step.path);
+        fileOk = stat.isFile() && stat.size === step.size;
+      } catch {
+        fileOk = false;
+      }
+      diag.args = shape;
+      diag.window = windowMatch;
+      diag.openFile = openFile;
+      diag.multi = multi;
+      diag.filter = filterMatch;
+      // Diagnosis only: shape and booleans, never a path, name or extension.
+      log('debug', 'native file dialog', `shape=${shape}`, `window=${windowMatch}`,
+          `openFile=${openFile}`, `multi=${multi}`, `filter=${filterMatch}`);
+      // A multi-select chooser still gets exactly one validated file: allowing
+      // more would be a choice we cannot verify.
+      return windowMatch && openFile && filterMatch && fileOk;
+    };
+    const answer = (args, sync) => {
+      if (served || !acceptable(args)) return null;
+      served = true;
+      diag.served = true;
+      settle({ ok: true });
+      return sync ? [step.path] : { canceled: false, filePaths: [step.path] };
+    };
+    const wrappedAsync = hasAsync
+      ? function (...args) {
+        const value = answer(args, false);
+        if (value) return Promise.resolve(value);
+        return original.async.apply(this, args);
+      }
+      : null;
+    const wrappedSync = hasSync
+      ? function (...args) {
+        const value = answer(args, true);
+        if (value) return value;
+        return original.sync.apply(this, args);
+      }
+      : null;
+    try {
+      if (wrappedAsync) dialogApi.showOpenDialog = wrappedAsync;
+      if (wrappedSync) dialogApi.showOpenDialogSync = wrappedSync;
+    } catch {
+      // A partial install must not survive the failure.
+      if (wrappedAsync && dialogApi.showOpenDialog === wrappedAsync) {
+        dialogApi.showOpenDialog = original.async;
+      }
+      if (wrappedSync && dialogApi.showOpenDialogSync === wrappedSync) {
+        dialogApi.showOpenDialogSync = original.sync;
+      }
+      return { ok: false, code: 'file-picker-unavailable', diag };
+    }
+    const waitMs = Math.max(100, Number(timeoutMs) || 15000);
+    // Kept referenced: this timer is the bound that restores the dialog
+    // functions when the click never produces a chooser call.
+    const timer = setTimeout(() => {
+      expire({ ok: false, code: 'file-picker-timeout' });
+      settle({ ok: false, code: 'file-picker-timeout' });
+    }, waitMs);
+    try {
+      const clicked = await Promise.race([Promise.resolve().then(task), expired]);
+      if (!clicked || !clicked.ok) {
+        return { ok: false, code: (clicked && clicked.code) || 'file-picker-missing', diag };
+      }
+      const result = await captured;
+      return result.ok ? { ok: true, diag } : { ok: false, code: result.code, diag };
+    } finally {
+      clearTimeout(timer);
+      // Only undo our own wrappers: another owner may have replaced them.
+      if (wrappedAsync && dialogApi.showOpenDialog === wrappedAsync) {
+        dialogApi.showOpenDialog = original.async;
+      }
+      if (wrappedSync && dialogApi.showOpenDialogSync === wrappedSync) {
+        dialogApi.showOpenDialogSync = original.sync;
+      }
+      diag.restored = (!wrappedAsync || dialogApi.showOpenDialog === original.async)
+        && (!wrappedSync || dialogApi.showOpenDialogSync === original.sync);
+    }
+  }
+
+  // Image file: use the client's chooser, then accept only its file-mode send
+  // dialog. An editor chip would be the image path, and an image-mode dialog is
+  // refused; neither is ever submitted and there is no clipboard fallback.
+  async function insertImageAsFile(contents, step, timeoutMs) {
+    const diag = {
+      type: step.type, via: 'file-picker', attempts: ['file-picker'],
+      roots: 0, named: 0, namedRoots: 0, images: 0, strayImages: 0,
+      videos: 0, dialogs: 0, strayText: false, classes: [], capture: null,
+    };
+    if (!(await resetComposer(contents))) return { ok: false, code: 'composer-empty', diag };
+    // The chooser attaches to an empty draft: anything composed would ride
+    // along, so it is checked again right before the click.
+    if (!(await waitComposerEmpty(contents, 2000))) return { ok: false, code: 'composer-empty', diag };
+    let captured;
+    try {
+      captured = await withFileDialogCapture(contents, step, timeoutMs, () => clickFilePicker(contents));
+    } catch {
+      captured = { ok: false, code: 'file-picker-failed', diag: null };
+    }
+    diag.capture = captured.diag || null;
+    if (!captured.ok) {
+      log('debug', 'file picker capture failed', `code=${captured.code}`);
+      return { ok: false, code: captured.code, diag };
+    }
+    const { probe, verdict } = await waitAttachmentState(contents, step.name, step.path, step.type, 10000);
+    if (probe) {
+      diag.roots = probe.roots || 0;
+      diag.named = probe.named || 0;
+      diag.namedRoots = probe.namedRoots || 0;
+      diag.images = probe.images || 0;
+      diag.strayImages = probe.strayImages || 0;
+      diag.videos = probe.videos || 0;
+      diag.dialogs = (probe.dialogs || []).length;
+      diag.strayText = Boolean(probe.strayText);
+      diag.classes = probe.classes || [];
+    }
+    // Safe stage summary: state, counts and mode booleans, never the name.
+    const first = (probe && probe.dialogs && probe.dialogs[0]) || null;
+    log('debug', 'file picker dialog', `state=${verdict.state}`, `dialogs=${diag.dialogs}`,
+        `fileMode=${Boolean(first && first.fileMode)}`,
+        `named=${Boolean(first && first.named)}`,
+        `sends=${first && Number.isFinite(first.sends) ? first.sends : 0}`);
+    if (verdict.state !== 'dialog') {
+      await dismissAttachmentDialog(contents);
+      await resetComposer(contents);
+      return {
+        ok: false,
+        code: verdict.state === 'dialog-ambiguous'
+          ? 'attachment-dialog-ambiguous' : 'attachment-insert-failed',
+        diag,
+      };
+    }
+    const dialog = first;
+    const allowed = attachmentDialogAllowed(dialog, step.type);
+    if (!allowed.ok || !dialog || dialog.fileMode !== true) {
+      await dismissAttachmentDialog(contents);
+      await resetComposer(contents);
+      return { ok: false, code: allowed.ok ? 'file-unsupported' : allowed.code, diag };
+    }
+    if (!(await waitComposerEmpty(contents, 2000))) {
+      await dismissAttachmentDialog(contents);
+      return { ok: false, code: 'composer-empty', diag };
+    }
+    return { ok: true, via: 'file-picker', target: 'dialog', diag };
+  }
+
+  // One clipboard URI paste, never a second insertion. Once the paste has
+  // been dispatched, a missing confirmation means the client may still be
+  // processing it: the only safe move is to stop, clear a possible draft and
+  // report it as uncertain.
+  async function insertAttachment(contents, step, timeoutMs) {
+    // A common image pasted as a file becomes an image element, so it takes
+    // the client's file chooser instead. No clipboard, no fallback.
+    if (imageFileStep(step)) return insertImageAsFile(contents, step, timeoutMs);
+    const diag = {
+      type: step.type,
+      attempts: [], roots: 0, named: 0, namedRoots: 0, images: 0, strayImages: 0,
+      videos: 0, dialogs: 0, strayText: false, classes: [],
+    };
+    if (!(await resetComposer(contents))) return { ok: false, code: 'composer-empty', diag };
+    const focused = await focusComposer(contents, timeoutMs);
+    if (!focused.ok) return { ok: false, code: focused.code, diag };
+    diag.attempts.push('uri-list');
+    const attempt = await pasteUriList(contents, step.path);
+    if (!attempt.ok) return { ok: false, code: attempt.code, diag };
+    const { probe, verdict } = await waitAttachmentState(contents, step.name, step.path, step.type, 8000);
+    if (probe) {
+      diag.roots = probe.roots || 0;
+      diag.named = probe.named || 0;
+      diag.namedRoots = probe.namedRoots || 0;
+      diag.images = probe.images || 0;
+      diag.strayImages = probe.strayImages || 0;
+      diag.videos = probe.videos || 0;
+      diag.dialogs = (probe.dialogs || []).length;
+      diag.strayText = Boolean(probe.strayText);
+      diag.classes = probe.classes || [];
+    }
+    if (verdict.state === 'dialog') {
+      const dialog = (probe && probe.dialogs && probe.dialogs[0]) || null;
+      const allowed = attachmentDialogAllowed(dialog, step.type);
+      if (!allowed.ok) {
+        await dismissAttachmentDialog(contents);
+        return { ok: false, code: allowed.code, diag };
+      }
+      return { ok: true, via: 'uri-list', target: 'dialog', diag };
+    }
+    if (verdict.state === 'editor') {
+      const allowed = attachmentEditorAllowed(probe, step.type);
+      if (!allowed.ok) {
+        await resetComposer(contents);
+        return { ok: false, code: allowed.code, diag };
+      }
+      return { ok: true, via: 'uri-list', target: 'editor', diag };
+    }
+    if (verdict.state === 'dialog-ambiguous') {
+      await dismissAttachmentDialog(contents);
+      return { ok: false, code: 'attachment-dialog-ambiguous', diag };
+    }
+    if (verdict.state === 'mixed') {
+      await resetComposer(contents);
+      return { ok: false, code: 'attachment-mixed-content', diag };
+    }
+    await resetComposer(contents);
+    return {
+      ok: false,
+      code: verdict.state === 'text' ? 'attachment-insert-failed' : 'attachment-insert-uncertain',
+      diag,
+      uncertain: true,
+    };
+  }
+
+  async function dismissAttachmentDialog(contents) {
+    try {
+      contents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+      contents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+    } catch {
+      /* window may be gone */
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+
+  // Click the send button of the one dialog that carries the exact name.
+  // Answers a code, never the dialog's text.
+  async function clickDialogSend(contents, name) {
+    try {
+      return await contents.executeJavaScript(`(() => {
+        ${ATTACHMENT_DIALOG_HELPERS}
+        const name = ${JSON.stringify(String(name || ''))};
+        const infos = findDialogs().map((el) => ({ el, info: dialogInfo(el, name) }));
+        // Re-verify right before clicking: exactly one logical dialog, and the
+        // target name must match as a whole token, not as a substring.
+        if (infos.length !== 1 || !infos[0].info.named) {
+          return { ok: false, code: 'attachment-dialog-ambiguous' };
+        }
+        const buttons = findButtons(infos[0].el).filter(isSend);
+        if (buttons.length !== 1) return { ok: false, code: 'attachment-dialog-ambiguous' };
+        const el = buttons[0];
+        const r = el.getBoundingClientRect();
+        const base = {
+          bubbles: true, cancelable: true, composed: true,
+          clientX: Math.round(r.left + r.width / 2), clientY: Math.round(r.top + r.height / 2),
+          button: 0, buttons: 1, pointerId: 1, pointerType: 'mouse', isPrimary: true,
+        };
+        el.dispatchEvent(new PointerEvent('pointerdown', base));
+        el.dispatchEvent(new MouseEvent('mousedown', base));
+        el.dispatchEvent(new PointerEvent('pointerup', { ...base, buttons: 0 }));
+        el.dispatchEvent(new MouseEvent('mouseup', { ...base, buttons: 0 }));
+        el.dispatchEvent(new MouseEvent('click', { ...base, buttons: 0 }));
+        return { ok: true };
+      })()`);
+    } catch {
+      return { ok: false, code: 'attachment-dialog-ambiguous' };
+    }
+  }
+
+  async function waitDialogGone(contents, name, timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      // eslint-disable-next-line no-await-in-loop
+      const probe = await attachmentProbe(contents, name, '');
+      if (!probe || (probe.dialogs || []).length === 0) return true;
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+    return false;
+  }
+
+  // The send dialog belongs to the chat opened before the native picker. Read
+  // the open session again right before the one submit click: a chat switch
+  // while the chooser was up would deliver the file to the wrong peer.
+  async function chatStillOpen(contents, chat, group) {
+    try {
+      const state = await chatOpenState(contents, group);
+      if (!state || !(Number(state.width) > 0)) return false;
+      const contact = String(state.contact || '').trim();
+      if (contact) return contact === chat;
+      // No title on screen means the session cannot be confirmed: refuse.
+      const header = String(state.header || '').trim();
+      return Boolean(header) && header.includes(chat);
+    } catch {
+      return false;
+    }
+  }
+
+  // One attachment per message. Same contract as sendMessageViaUi: a plain
+  // result object, a `boundary` once the commit gesture was attempted, and
+  // `uncertain` when the outcome after that gesture is unknown (never retried
+  // from here).
+  async function sendAttachmentViaUi(spec) {
+    const chat = String((spec && spec.chat) || '');
+    const kindValue = spec && spec.kind;
+    const kind = (kindValue === 'group' || Number(kindValue) === 2) ? 'group' : 'private';
+    const cost = 'ui-attachment';
+    const fail = (code, extra) => ({ ok: false, code, chat, len: 0, media: 0, cost, ...(extra || {}) });
+    if (!chat) return fail('chat-not-found', { detail: 'chat name required' });
+    const validated = await validateAttachmentSteps(spec && spec.steps);
+    if (!validated.ok) {
+      const code = validated.code === 'file-unsupported' ? 'file-unsupported' : 'attachment-invalid';
+      return fail(code, { detail: validated.code });
+    }
+    const step = validated.step;
+
+    const uiConfig = config.bot && config.bot.ui ? config.bot.ui : {};
+    const queueTimeoutMs = Number((spec && spec.queueTimeoutMs) || uiConfig.queueTimeoutMs) || 0;
+    const boundsOverride = spec && Array.isArray(spec.bounds) ? spec.bounds : null;
+    const composerTimeoutMs = Number((spec && spec.composerTimeoutMs) || uiConfig.composerTimeoutMs)
+      || 15000;
+    let boundary;
+
+    const result = await withUiSendLock(queueTimeoutMs, async () => {
+      // Pace first: a rate-limited call must not open a chat or touch the
+      // composer. A failure below refunds the token.
+      const ticket = botRate.take(kind);
+      if (!ticket.ok) return fail('rate-limited', { waitMs: ticket.waitMs });
+      let refund = true;
+      // The boundary is the last moment before the commit gesture: after it
+      // the outcome is unknown and must not be retried.
+      const mark = () => {
+        if (config.mode !== 'bot') return;
+        boundary = { seq: botEventSeq, at: Date.now() };
+        refund = false;
+      };
+      try {
+        const contents = await mainUiContents();
+        if (!contents) return fail('no-window', { detail: 'no #/main window yet' });
+        // Same layout requirements as a rich send: the window has to be on
+        // screen, in front, and free of client modals.
+        try {
+          const win = electron.BrowserWindow.fromWebContents(contents);
+          if (win && !win.isDestroyed()) {
+            const bounds = boundsOverride
+              || ((uiConfig.bounds || (config.test && config.test.windowBounds)) || null);
+            if (Array.isArray(bounds) && bounds.length >= 4) {
+              win.setBounds({
+                x: Number(bounds[0]),
+                y: Number(bounds[1]),
+                width: Number(bounds[2]),
+                height: Number(bounds[3]),
+              });
+            }
+            win.show();
+            win.focus();
+            win.moveTop();
+            try {
+              win.setAlwaysOnTop(true);
+              win.setAlwaysOnTop(false);
+            } catch {
+              /* platform without always-on-top */
+            }
+          }
+        } catch {
+          /* window raise is best effort */
+        }
+        await dismissClientDialogs(contents);
+        const lookupMs = Number(uiConfig.chatLookupMs) || 8000;
+        const missTtlMs = Number(uiConfig.chatMissTtlMs) || 60000;
+        const missKey = chat.toLowerCase();
+        const missUntil = chatMissUntil.get(missKey);
+        if (missUntil && missUntil > Date.now()) {
+          return fail('chat-not-found', {
+            detail: `cached miss for ${Math.ceil((missUntil - Date.now()) / 1000)}s (lookup is expensive)`,
+          });
+        }
+        const opened = await openChatByName(contents, chat, lookupMs, kind === 'group');
+        if (!opened.ok) {
+          if (opened.code === 'chat-not-found' || opened.code === 'chat-click-ineffective') {
+            chatMissUntil.set(missKey, Date.now() + missTtlMs);
+          }
+          return fail(opened.code, { detail: opened.detail });
+        }
+        chatMissUntil.delete(missKey);
+        await new Promise((resolve) => setTimeout(resolve, 900));
+        const inserted = await insertAttachment(contents, step, composerTimeoutMs);
+        if (!inserted.ok) {
+          await resetComposer(contents);
+          return fail(inserted.code, {
+            diag: inserted.diag,
+            ...(inserted.uncertain ? { uncertain: true } : {}),
+          });
+        }
+        if (inserted.target === 'dialog') {
+          // The chooser path re-reads the session before the click; a mismatch
+          // closes the dialog and returns without a submit or a boundary.
+          if (inserted.via === 'file-picker'
+              && !(await chatStillOpen(contents, chat, kind === 'group'))) {
+            await dismissAttachmentDialog(contents);
+            return fail('chat-not-found', { detail: 'session changed before submit', diag: inserted.diag });
+          }
+          mark();
+          const clicked = await clickDialogSend(contents, step.name);
+          if (!clicked.ok) {
+            await dismissAttachmentDialog(contents);
+            return fail(clicked.code || 'attachment-dialog-ambiguous', { diag: inserted.diag });
+          }
+          const gone = await waitDialogGone(contents, step.name, 10000);
+          const empty = await waitComposerEmpty(contents, 3000);
+          if (!gone || !empty) {
+            return fail('composer-empty', { detail: 'submit unconfirmed', diag: inserted.diag });
+          }
+          refund = false;
+          log('info', 'send-attachment', 'submitted', `type=${step.type}`, `size=${step.size}`,
+              `via=${inserted.via}`, 'submit=dialog', `wid=${contents.id}`);
+          return {
+            ok: true,
+            code: 'ok',
+            chat,
+            attachment: { type: step.type, name: step.name, size: step.size },
+            len: 0,
+            ats: 0,
+            media: 1,
+            cost,
+            windowId: contents.id,
+            submit: 'dialog',
+            via: inserted.via,
+          };
+        }
+        const useDom = await contents.executeJavaScript(
+          `Boolean((${EDITOR_ROOT_JS})?.classList.contains('ProseMirror'))`,
+        ).catch(() => false);
+        const submit = useDom ? 'enter-dom' : 'enter';
+        mark();
+        if (useDom) await domPressEnter(contents);
+        else pressKey(contents, 'Return', '\r');
+        const emptied = await waitComposerEmpty(contents, 10000);
+        if (!emptied) {
+          return fail('composer-empty', { detail: 'submit unconfirmed', diag: inserted.diag });
+        }
+        refund = false;
+        log('info', 'send-attachment', 'submitted', `type=${step.type}`, `size=${step.size}`,
+            `via=${inserted.via}`, `submit=${submit}`, `wid=${contents.id}`);
+        return {
+          ok: true,
+          code: 'ok',
+          chat,
+          attachment: { type: step.type, name: step.name, size: step.size },
+          len: 0,
+          ats: 0,
+          media: 1,
+          cost,
+          windowId: contents.id,
+          submit,
+          via: inserted.via,
+        };
+      } finally {
+        if (refund) botRate.refund(kind);
+      }
+    });
+    if (boundary) {
+      result.boundary = boundary;
+      if (!result.ok) result.uncertain = true;
+    }
+    return result;
   }
 
   // Test-only: dump the message container structure so selectors are based on
@@ -5088,6 +6310,7 @@
       // D11: text and images leave through the UI channel, paced by bot.rate.
       sendText: (spec) => sendTextViaUi(spec),
       sendImage: (spec) => sendImageViaUi(spec),
+      sendAttachment: (spec) => sendAttachmentViaUi(spec),
     }),
     // Route-scoped renderer contributions for a given hash; also the seam the
     // harness uses to verify routing without an Electron window.

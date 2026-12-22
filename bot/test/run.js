@@ -43,7 +43,7 @@ function fakeBridge(overrides = {}) {
         return { ok: true, chatType: 2, peerUid: PROFILE.groupUid, displayName: PROFILE.groupName };
       }
       if (params.uin === PROFILE.uin || params.uid === PROFILE.uid) {
-        return { ok: true, chatType: 1, peerUid: PROFILE.uid, displayName: PROFILE.nick };
+        return { ok: true, chatType: 1, peerUid: PROFILE.uid, uin: PROFILE.uin, displayName: PROFILE.nick };
       }
       if (params.name === '重名') return { ok: false, code: 'chat-ambiguous', candidates: [{}, {}] };
       return { ok: false, code: 'unknown', uin: params.uin };
@@ -515,13 +515,68 @@ const groupMessage = {
     assert.strictEqual((await onebot.action('get_group_info', { ...params, no_cache: true })).retcode, 1403);
   });
 
-  await check('get_friend_list skips entries without a uin', async () => {
+  await check('get_friend_list refreshes self once and filters it on a cold start', async () => {
+    const { onebot, bridge } = newOneBot({
+      'friend.list': { ok: true, friends: [
+        { uid: 'u_SELF', uin: '10000', nickname: '机器人' },
+        { uid: 'u_SELF', uin: '10099', nickname: '同 uid' },
+        { uid: 'u_ALIAS', uin: '10000', nickname: '同 uin' },
+        { uid: 'u_F', uin: '10001', nickname: '好友' },
+      ] },
+    });
+    onebot.self = { user_id: null, nickname: null, uid: null };
+    const result = await onebot.action('get_friend_list', {});
+    assert.strictEqual(result.retcode, 0);
+    assert.deepStrictEqual(result.data.map((f) => f.user_id), [10001]);
+    assert.strictEqual(bridge.calls.filter((c) => c.method === 'peer.self').length, 1);
+  });
+
+  await check('get_friend_list fails clearly when self is still unknown', async () => {
+    for (const self of [undefined, { uid: 'u_SELF', uin: null, nickName: '' }]) {
+      const { onebot, bridge } = newOneBot({ 'peer.self': self ? { ok: true, self } : { ok: true } });
+      onebot.self = { user_id: null, nickname: null, uid: null };
+      const result = await onebot.action('get_friend_list', {});
+      assert.strictEqual(result.status, 'failed');
+      assert.strictEqual(result.retcode, 1500);
+      assert.match(result.wording, /identity unavailable/);
+      assert.strictEqual(bridge.calls.filter((c) => c.method === 'peer.self').length, 1);
+      assert.ok(!bridge.calls.some((c) => c.method === 'friend.list'));
+    }
+  });
+
+  await check('get_friend_list falls back to the uin when self has no uid', async () => {
     const { onebot } = newOneBot({
-      'friend.list': { ok: true, friends: [{ uid: 'u_NOUIN', uin: null, nickname: 'x' }, { uid: 'u_Y', uin: '7', nickname: 'y' }] },
+      'peer.self': { ok: true, self: { uin: '10000', nickName: '机器人' } },
+      'friend.list': { ok: true, friends: [
+        { uid: 'u_SELF', uin: '10000', nickname: '我' },
+        { uid: 'u_F', uin: '10001', nickname: '好友' },
+      ] },
+    });
+    onebot.self = { user_id: null, nickname: null, uid: null };
+    const result = await onebot.action('get_friend_list', {});
+    assert.deepStrictEqual(result.data.map((f) => f.user_id), [10001]);
+  });
+
+  await check('get_friend_list keeps order, dedupes ids and drops invalid numbers', async () => {
+    const { onebot } = newOneBot({
+      'friend.list': { ok: true, friends: [
+        { uid: 'u_2', uin: '10002', nickname: '二' },
+        { uid: 'u_1', uin: 10001, nickname: '一' },
+        { uid: 'u_2b', uin: '10002', nickname: '二重复' },
+        { uid: 'u_3', uin: '10003', nickname: '三' },
+        { uid: 'u_0', uin: '0' },
+        { uid: 'u_neg', uin: '-1' },
+        { uid: 'u_text', uin: 'abc' },
+        { uid: 'u_frac', uin: '1.5' },
+        { uid: 'u_exp', uin: '1e3' },
+        { uid: 'u_big', uin: '9007199254740993' },
+        { uid: 'u_null', uin: null },
+        { uid: 'u_none' },
+      ] },
     });
     const result = await onebot.action('get_friend_list', {});
-    assert.strictEqual(result.data.length, 1);
-    assert.strictEqual(result.data[0].user_id, 7);
+    assert.deepStrictEqual(result.data.map((f) => f.user_id), [10002, 10001, 10003]);
+    assert.deepStrictEqual(result.data.map((f) => f.nickname), ['二', '一', '三']);
   });
 
   await check('get_group_member_list returns uin + nickname and skips unresolved', async () => {
@@ -557,12 +612,24 @@ const groupMessage = {
     const hit = await onebot.action('get_msg', { message_id: id });
     assert.strictEqual(hit.data.message_type, 'private');
     assert.strictEqual(hit.data.raw_message, 'hello');
+    assert.strictEqual(hit.data.target_id, Number(PROFILE.uin));
     assert.strictEqual(hit.data.real_id, id);
     assert.strictEqual(hit.data.raw_message_id, '7716000000000000001');
     const miss = await onebot.action('get_msg', { message_id: 999999 });
     assert.strictEqual(miss.status, 'failed');
     assert.strictEqual(miss.retcode, 1404);
     assert.ok(bridge.calls.some((call) => call.method === 'msg.get'));
+  });
+
+  await check('private quote targets follow direction and omit mismatched recipients', async () => {
+    const { onebot } = newOneBot({
+      'peer.resolve': { ok: true, chatType: 1, peerUid: 'u_OTHER', uin: '10002' },
+      arrivals: [{ ...groupMessage, chatType: 1, peerUid: PROFILE.uid }],
+    });
+    const read = async id => (await onebot.action('get_msg', { message_id: onebot.ids.shortFor(id) })).data;
+    assert.strictEqual((await read(groupMessage.msgId)).target_id, 10000);
+    assert.ok(!('target_id' in await read('7716000000000000001')));
+    assert.ok(!('target_id' in await read('7716000000000000009')));
   });
 
   await check('delete_msg recalls the message the store knows', async () => {
@@ -713,7 +780,103 @@ const groupMessage = {
     assert.strictEqual(onebot.metaLifecycle('connect').sub_type, 'connect');
   });
 
+  const imageToken = (char) => `oicq-image-${char.repeat(32)}`;
+
+  await check('inbound images prefer the token and keep only a safe legacy id', () => {
+    const { onebot } = newOneBot();
+    const event = onebot.toMessageEvent({
+      ...groupMessage,
+      elems: [
+        { type: 'image', imageId: imageToken('a'), fileId: 'uuid-a', fileName: 'same.jpg' },
+        { type: 'text', text: 'caption' },
+        { type: 'image', imageId: imageToken('b'), fileId: 'uuid-b', fileName: 'same.jpg' },
+      ],
+    });
+    const images = event.message.filter((segment) => segment.type === 'image');
+    assert.deepStrictEqual(images.map((segment) => segment.data.file), [imageToken('a'), imageToken('b')]);
+    for (const segment of images) assert.strictEqual(segment.data.url, '');
+    assert.ok(!JSON.stringify(event).includes('uuid-'), 'the token wins over QQ file identity');
+    const data = (fields) => onebot.toMessageEvent({
+      ...groupMessage, elems: [{ type: 'image', ...fields }],
+    }).message[0].data;
+    // No registration (default roots or an old bridge): the legacy id stays
+    // available for display, but it is never dressed up as a token.
+    assert.strictEqual(data({ fileId: 'uuid', fileName: 'guess.jpg' }).file, 'uuid');
+    assert.strictEqual(data({ fileName: 'photo.jpg' }).file, 'photo.jpg');
+    assert.strictEqual(data({ imageId: imageToken('c'), fileId: 'uuid' }).file, imageToken('c'));
+    assert.strictEqual(data({ imageId: 'not-a-token', fileId: 'uuid2' }).file, 'uuid2');
+    for (const fields of [
+      { fileName: '/etc/passwd' },
+      { fileName: '..\\secret.jpg' },
+      { fileId: 'file:///etc/passwd' },
+      { fileName: 'https://example.org/a.png' },
+      { fileName: `oicq-image-${'a'.repeat(32)}` },
+      { fileName: 'bad\u0000name' },
+    ]) {
+      assert.strictEqual(data(fields).file, '', JSON.stringify(fields));
+    }
+  });
+
+  await check('an event and get_msg hand out the same image token', async () => {
+    const token = imageToken('c');
+    const message = {
+      ...groupMessage,
+      msgId: '7716000000000000021',
+      elems: [{ type: 'image', imageId: token }],
+    };
+    const { onebot } = newOneBot({ 'msg.get': { ok: true, message } });
+    const event = onebot.toOneBotEvents({ kind: 'message', message })[0];
+    const fetched = await onebot.action('get_msg', { message_id: event.message_id });
+    assert.strictEqual(fetched.retcode, 0, JSON.stringify(fetched));
+    assert.strictEqual(event.message[0].data.file, token);
+    assert.strictEqual(fetched.data.message[0].data.file, token);
+  });
+
+  await check('get_image returns the registered cache file through the bridge', async () => {
+    const dir = fs.mkdtempSync(pathMod.join(os.tmpdir(), 'oicq-get-image-'));
+    const file = pathMod.join(dir, 'cached.png');
+    fs.writeFileSync(file, 'image');
+    try {
+      const token = imageToken('d');
+      const { onebot, bridge } = newOneBot({ 'image.get': { ok: true, file } });
+      const result = await onebot.action('get_image', { file: token });
+      assert.strictEqual(result.retcode, 0, JSON.stringify(result));
+      assert.deepStrictEqual(result.data, { file });
+      assert.deepStrictEqual(bridge.calls.find((call) => call.method === 'image.get').params, { file: token });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await check('get_image fails closed and never accepts a path or a QQ file name', async () => {
+    const denied = imageToken('e');
+    const unknown = imageToken('f');
+    const { onebot, bridge } = newOneBot({
+      'image.get': (params) => (params.file === denied
+        ? { ok: false, code: 'denied', detail: 'outside-source-root' }
+        : { ok: false, code: 'unknown', detail: 'unregistered-token' }),
+    });
+    const refusal = await onebot.action('get_image', { file: denied });
+    assert.strictEqual(refusal.retcode, 1403);
+    assert.match(refusal.wording, /denied/);
+    assert.strictEqual((await onebot.action('get_image', { file: unknown })).retcode, 1404);
+    assert.strictEqual((await onebot.action('get_image', { file: '/etc/passwd' })).retcode, 1404);
+    assert.strictEqual((await onebot.action('get_image', { file: 'guess.jpg' })).retcode, 1404);
+    assert.strictEqual((await onebot.action('get_image', {})).retcode, 1400);
+    assert.strictEqual(bridge.calls.filter((call) => call.method === 'image.get').length, 2,
+      'only well-formed tokens reach the bridge');
+    const unreadable = await newOneBot({ 'image.get': { ok: true, file: '/nonexistent/oicq-image.png' } });
+    assert.strictEqual((await unreadable.onebot.action('get_image', { file: unknown })).retcode, 1500);
+    const oldBridge = await newOneBot({ 'image.get': { __reject: true, code: 'unknown-method' } });
+    assert.strictEqual((await oldBridge.onebot.action('get_image', { file: unknown })).retcode, 1403);
+  });
+
   await require('./reliability.js')(check);
+  await require('./forward.js')(check);
+  await require('./ark.js')(check);
+  await require('./file.js')(check);
+  await require('./record.js')(check);
+  await require('./attachment.js')(check);
   await require('./group-info.js')(check);
   await require('./notices.js')(check);
   await require('./state-tool.js')(check);

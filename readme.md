@@ -129,7 +129,7 @@ Tracked deliverables:
 
 | Path | What |
 | --- | --- |
-| `runtime/` | embedded JS host, kernel bridge/RPC, bot store, identity, login policy |
+| `runtime/` | embedded JS host, kernel bridge/RPC, bot store, inbound image registry, identity, login policy |
 | `runtime/builtin/` | builtins: `bot-bridge`, `kernel-capture`, `no-update`, … |
 | `bot/` | OneBot 11 front-end (independent Node process), deploy units, README |
 | `scripts/` | `qq-upgrade-check.sh`, `qq-fault-inject.sh`, `qq-frame-shape.py`, `qq-check-listen.js`, `soak.sh`, `oicq-bridge-rpc.py` |

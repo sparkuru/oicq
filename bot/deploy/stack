@@ -17,6 +17,9 @@ main() {
     if [[ "$role" == qq ]]; then
         exec docker compose --env-file "$data/compose.env" -f "$here/oicq.compose.yaml" "$@"
     fi
+    # Absolute path to this deploy directory, so the isolated service can
+    # mount guarded_news.py from it.
+    export OICQ_DEPLOY_DIR="$here"
     exec docker compose --env-file "$data/compose.env" --project-directory "$data/kisara" \
         -f "$here/kisara-local.compose.yaml" "$@"
 }

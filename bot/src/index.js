@@ -106,7 +106,7 @@ async function main() {
     timeoutMs: config.bridge.timeoutMs,
     log,
   });
-  const onebot = new OneBot({ bridge, log, imageConfig: config.onebot, exclusiveWriter: config.onebot.exclusiveWriter, statePath: config.onebot.statePath });
+  const onebot = new OneBot({ bridge, log, imageConfig: config.onebot, attachmentConfig: config.onebot, exclusiveWriter: config.onebot.exclusiveWriter, statePath: config.onebot.statePath });
   onebot.bridge = bridge;
 
   const sinks = [];

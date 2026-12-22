@@ -3,6 +3,19 @@ const assert = require('node:assert/strict');
 const { OneBot } = require('../src/onebot');
 
 module.exports = async function groupInfo(check) {
+  await check('group sender roles expire and cannot transfer to another sender or a private event', () => {
+    const bot = new OneBot({ bridge: {} });
+    const message = { chatType: 2, peerUid: '30001', senderUid: 'u_B', senderUin: '10002', msgId: '113',
+      senderRole: { groupId: '30001', uid: 'u_B', role: 'admin', uin: '10002', expires: Date.now() + 60000 } };
+    const role = change => bot.toMessageEvent({ ...message, ...change }).sender.role;
+    assert.equal(role({}), 'admin');
+    assert.equal(role({ chatType: 1 }), undefined);
+    assert.equal(role({ peerUid: '30002' }), undefined);
+    assert.equal(role({ senderUid: 'u_A' }), undefined);
+    assert.equal(role({ senderUin: '10003' }), undefined);
+    message.senderRole.expires = Date.now() - 1;
+    assert.equal(role({}), undefined);
+  });
   await check('group queries join legacy owner by group and uid, with partial profile coverage', async () => {
     const group = { groupId: '30001', name: 'A', maxMember: 500, memberCount: 3, ownerUid: 'u_A' };
     const rows = [{ uid: 'u_A', uin: '10001', nick: 'A', cardName: 'B' },
@@ -21,6 +34,8 @@ module.exports = async function groupInfo(check) {
     assert.deepEqual(members.data[0], { ...params, nickname: 'A', card: 'B', role: 'owner' });
     assert.deepEqual((await bot.action('get_group_member_info', params)).data, members.data[0]);
     assert.equal(members.data[1].role, undefined);
+    rows[1].role = 'admin';
+    assert.equal((await bot.action('get_group_member_info', { ...params, user_id: 10002 })).data.role, 'admin');
     group.ownerUid = rows[0].uid = '';
     assert.equal((await bot.action('get_group_member_info', params)).data.role, undefined);
     rows[0].role = 'owner';

@@ -3,6 +3,8 @@
 // (NoneBot2 / AstrBot configured as "reverse ws" servers), which is the usual
 // deployment when the bot runs behind NAT.
 
+const { wsStream } = require('./stream.js');
+
 let WebSocket;
 try {
   // eslint-disable-next-line global-require
@@ -51,7 +53,8 @@ function createReverseClients({ urls, accessToken, onebot, log }) {
         if (socket.readyState === 1) socket.send(JSON.stringify(onebot.fail(1400, 'invalid action frame', payload?.echo)));
         return;
       }
-      const result = await onebot.action(payload.action, payload.params || payload);
+      const result = await onebot.action(payload.action, payload.params || payload, wsStream(socket, payload.echo));
+      if (result && result.__streamed) return;
       if (payload.echo !== undefined) result.echo = payload.echo;
       if (socket.readyState === 1) socket.send(JSON.stringify(result));
     });

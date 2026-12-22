@@ -12,6 +12,7 @@
     "test": "node test/run.js"
   },
   "dependencies": {
+    "silk-wasm": "3.7.1",
     "ws": "8.23.1"
   }
 }

@@ -104,14 +104,14 @@ async function exercise(auto, fault, requested = 1) {
   // A friend's name can be the last message in another chat. Only the
   // dedicated title is allowed to select a row, and the header must agree.
   const row = (title, preview, x) => ({
-    textContent: title + preview, querySelector: () => ({ textContent: title }),
+    contains: el => el === x, textContent: title + preview, querySelector: () => ({ textContent: title }),
     getBoundingClientRect: () => ({ left: x, top: 0, width: 10, height: 10 }),
   });
-  const rows = [row('Group', 'Alice', 0), row('Alice', 'Hi', 20)];
+  const rows = [row('Group', 'Alice', 0), row('Alice', 'Hi', 10), row('Alice', 'Hi', 20)];
   const clicks = [];
   const ui = {
     isDestroyed: () => false,
-    executeJavaScript: script => vm.runInNewContext(script, { document: { querySelectorAll: () => rows } }),
+    executeJavaScript: script => vm.runInNewContext(script, { document: { querySelectorAll: () => rows, elementFromPoint: () => 20 } }),
     sendInputEvent: e => clicks.push(e.x),
   };
   const chat = vm.createContext({
@@ -126,6 +126,20 @@ async function exercise(auto, fault, requested = 1) {
   assert.equal((await chat.openChatByName(ui, 'Alice')).code, 'chat-ambiguous');
   assert.equal(await chat.waitChatOpen(ui, 'Ali', 1, true), false);
   assert.deepEqual(clicks, [25, 25]);
+  const header = vm.createContext({ log() {}, setTimeout });
+  vm.runInContext(section('  async function chatOpenState(', '  // The DOM sequence'), header);
+  const contact = {
+    textContent: 'Group(3)', getBoundingClientRect: () => ({ width: 99 }),
+    querySelector: selector => selector === '.text-ellipsis' ? { textContent: 'Group' } : null,
+  };
+  const headerUi = { executeJavaScript: script => vm.runInNewContext(script, {
+    document: { querySelector: () => contact, querySelectorAll: () => [contact] },
+  }) };
+  assert.equal(await header.waitChatOpen(headerUi, 'Group', 1, true, true), true);
+  assert.equal(await header.waitChatOpen(headerUi, 'Gro', 1, true, true), false);
+  assert.equal(await header.waitChatOpen(headerUi, 'Group', 1, true, false), false);
+  contact.querySelector = () => null;
+  assert.equal(await header.waitChatOpen(headerUi, 'Group', 1, true, true), false);
   const context = vm.createContext({ config: { mode: 'bot' } });
   vm.runInContext(code, context);
   for (const sep of ['\r', '\n', '\u2028', '\u2029']) {

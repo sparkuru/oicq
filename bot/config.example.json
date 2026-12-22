@@ -10,6 +10,7 @@
     "exclusiveWriter": false,
     "imagePathMap": {},
     "imageOrigins": [],
+    "attachmentRoots": [],
     "statePath": "bot/.state.json",
     "http": { "enabled": true, "host": "127.0.0.1", "port": 6700 },
     "wsForward": { "enabled": true, "host": "127.0.0.1", "port": 6700, "path": "/" },

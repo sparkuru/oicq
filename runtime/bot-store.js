@@ -60,6 +60,42 @@ function orderOf(message) {
   };
 }
 
+function positiveId(value) {
+  return typeof value === 'string' && /^[1-9]\d*$/.test(value);
+}
+
+// Epoch seconds as an exact positive safe integer, from either the string the
+// client sends or an already parsed number. Anything else is not evidence.
+function positiveTime(value) {
+  if (typeof value !== 'string' && typeof value !== 'number') return null;
+  const text = String(value);
+  if (!/^[1-9]\d*$/.test(text)) return null;
+  const time = Number(text);
+  return Number.isSafeInteger(time) ? time : null;
+}
+
+// A reply to one of our group sends is matched by (msgRandom, clientSeq).
+// Those live on the kernel record, not the normalised message, so keep just
+// the pair beside the message: it survives persistence without `raw` and is
+// never part of the model the bridge receives. Only our own group sends can
+// be quoted back to us, and only when the account identity is known; private
+// chats, other senders and unknown self are left out of the snapshot.
+function quoteKeyFrom(value) {
+  if (!value || typeof value !== 'object') return null;
+  if (!positiveId(value.msgRandom) || !positiveId(value.clientSeq)) return null;
+  return { msgRandom: value.msgRandom, clientSeq: value.clientSeq };
+}
+
+function quoteKeyOf(message) {
+  return message && message.raw ? quoteKeyFrom(message.raw) : null;
+}
+
+function storedQuote(entry, selfUid) {
+  if (!selfUid || !entry || !entry.message) return null;
+  if (entry.message.chatType !== 2 || entry.message.senderUid !== selfUid) return null;
+  return quoteKeyFrom(entry.quote);
+}
+
 function compareOrder(a, b) {
   if (a.time !== b.time) return a.time - b.time;
   const left = a.seq;
@@ -207,6 +243,63 @@ function createBotStore(options = {}) {
     dirty = true;
   }
 
+  // QQ 3.2.18 quotes our group sends via a nested server snapshot. Its
+  // msgId differs and the provisional local seq can lag by one. Never
+  // import the snapshot or use nearest-seq matching for an actionable ID.
+  function groupQuoteTarget(message, reply) {
+    if (message.chatType !== 2 || !message.peerUid || !selfUid || reply?.senderUidStr !== selfUid
+        || reply.replayMsgId !== '0' || !Array.isArray(message.raw?.records)) return null;
+    if (!positiveId(reply.sourceMsgIdInRecords) || !positiveId(reply.replayMsgSeq)
+        || !positiveId(reply.replyMsgTime)) return null;
+    const snapshots = message.raw.records.filter(row => row?.msgId === reply.sourceMsgIdInRecords);
+    if (snapshots.length !== 1) return null;
+    const source = snapshots[0];
+    if (source.chatType !== 2 || source.peerUid !== message.peerUid || source.senderUid !== selfUid
+        || source.msgSeq !== reply.replayMsgSeq || source.msgTime !== reply.replyMsgTime
+        || !positiveId(source.msgRandom) || !positiveId(source.clientSeq)) return null;
+    let match = null;
+    for (const entry of messages.values()) {
+      const candidate = entry.message;
+      const quote = entry.quote;
+      if (candidate.chatType !== 2 || candidate.peerUid !== message.peerUid
+          || candidate.senderUid !== selfUid || !quote
+          || quote.msgRandom !== source.msgRandom || quote.clientSeq !== source.clientSeq
+          || !candidate.time || Math.abs(candidate.time - Number(source.msgTime)) > 2) continue;
+      if (match || candidate.msgType === 5 || candidate.msgId === message.msgId) return null;
+      match = candidate.msgId;
+    }
+    return match;
+  }
+
+  // A private reply from the Linux client can arrive with replayMsgId "0"
+  // while replayMsgSeq/senderUidStr still name the quoted message. Backfill
+  // only from one exact local record: same private conversation, same sender,
+  // same nonzero seq and the same msgTime. Missing, recalled or contradictory
+  // evidence stays unresolved instead of being guessed.
+  function privateQuoteTarget(message, segment, reply) {
+    if (message.chatType !== 1 || !message.peerUid || !segment || !reply) return null;
+    if (reply.replayMsgId !== '0') return null;
+    if (segment.sourceMsgId) return null; // an existing direct ID is never replaced
+    const sourceSeq = segment.sourceSeq;
+    const sourceSender = segment.sourceSenderUid;
+    if (!positiveId(sourceSeq) || !sourceSender) return null;
+    const replyTime = positiveTime(reply.replyMsgTime);
+    if (replyTime === null) return null;
+    const index = seqIndex.get(message.peerUid);
+    const list = index ? index.get(sourceSeq) : null;
+    // A reused seq (two records, even with one matching time) is ambiguous.
+    if (!list || list.length !== 1) return null;
+    if (Number(list[0].time) !== replyTime) return null;
+    const candidate = get(list[0].msgId);
+    if (!candidate || candidate.msgId === message.msgId) return null;
+    if (candidate.chatType !== 1 || candidate.peerUid !== message.peerUid) return null;
+    if (candidate.senderUid !== sourceSender) return null;
+    if (Number(candidate.msgType) === 5) return null;
+    if (!candidate.time || Number(candidate.time) !== replyTime) return null;
+    if (seqKey(candidate.seq) !== sourceSeq) return null;
+    return candidate.msgId;
+  }
+
   function toMessage(record) {
     const message = record && record.elems ? record : normalizeMessage(record);
     // Reject reply IDs already rounded by JSON parsing before the normalizer
@@ -215,6 +308,17 @@ function createBotStore(options = {}) {
       if (element.type !== 'reply') continue;
       const id = element.raw?.replyElement?.replayMsgId ?? element.sourceMsgId;
       if (typeof id === 'number' && !Number.isSafeInteger(id)) element.sourceMsgId = null;
+      else if (id === '0') {
+        const groupTarget = groupQuoteTarget(message, element.raw?.replyElement);
+        if (groupTarget) element.sourceMsgId = groupTarget;
+        else if (message.chatType === 1) {
+          if (element.sourceMsgId == null) {
+            element.sourceMsgId = privateQuoteTarget(message, element, element.raw?.replyElement);
+          }
+        } else {
+          element.sourceMsgId = groupTarget;
+        }
+      }
     }
     return message;
   }
@@ -267,7 +371,7 @@ function createBotStore(options = {}) {
       const sameSeq = order.seq && seqIndex.get(peer) ? seqIndex.get(peer).get(order.seq) : null;
       if (sameSeq && sameSeq.some((item) => item.time !== order.time)) stats.conflicts += 1;
 
-      messages.set(msgId, { message, order, source: result.source, at: now() });
+      messages.set(msgId, { message, order, source: result.source, at: now(), quote: quoteKeyOf(message) });
       if (key) canonical.set(key, msgId);
       linkSeq(peer, order.seq, msgId, order.time);
       if (selfUid && message.senderUid === selfUid) result.self.push(msgId);
@@ -385,7 +489,10 @@ function createBotStore(options = {}) {
   function snapshot() {
     const list = [];
     for (const entry of messages.values()) {
-      list.push({ source: entry.source, at: entry.at, message: leanForDisk(entry.message) });
+      const item = { source: entry.source, at: entry.at, message: leanForDisk(entry.message) };
+      const quote = storedQuote(entry, selfUid);
+      if (quote) item.quote = quote;
+      list.push(item);
     }
     const peerList = [];
     for (const [key, state] of peers.entries()) {
@@ -410,7 +517,8 @@ function createBotStore(options = {}) {
       const msgId = message && message.msgId;
       if (!msgId || messages.has(String(msgId))) continue;
       const order = orderOf(message);
-      messages.set(String(msgId), { message, order, source: key.source || 'restore', at: key.at || 0 });
+      const quote = storedQuote({ message, quote: key.quote }, selfUid);
+      messages.set(String(msgId), { message, order, source: key.source || 'restore', at: key.at || 0, quote });
       linkSeq(message.peerUid || '', order.seq, String(msgId), order.time);
       const canonicalOf = canonicalKey(message, order);
       if (canonicalOf) canonical.set(canonicalOf, String(msgId));

@@ -40,6 +40,19 @@
       "groupPerMinute": 20,
       "burst": 3
     },
+    "image": {
+      "enabled": true,
+      "roots": [],
+      "cacheDir": null,
+      "maxBytes": 16777216,
+      "maxEntries": 128,
+      "maxTotalBytes": 268435456,
+      "ttlMs": 86400000
+    },
+    "record": {
+      "enabled": true,
+      "roots": []
+    },
     "login": {
       "mode": "frames",
       "kickPolicy": "stay",
